@@ -132,6 +132,7 @@ def _read_local_log_temperature(cimp_mod, eff: dict[str, Any]) -> tuple[float | 
 def _build_readonly_ssh_probe_cmd(eff: dict[str, Any], nonce: str, *, skip_hw: bool = False) -> str:
     """Build a strictly read-only remote probe script (lock check, NICs/WoL, PCI GPUs/driver, Pico, nvidia-smi temp)."""
     pico_q = shlex.quote(str(eff.get("pico_port") or ""))
+    py_q = shlex.quote(str(eff.get("bench_py") or "python3"))
     return (
         f"echo DOC_OK_{nonce}; "
         f"BUSY={1 if skip_hw else 0}; "
@@ -167,6 +168,7 @@ def _build_readonly_ssh_probe_cmd(eff: dict[str, Any], nonce: str, *, skip_hw: b
         f"  elif ls /dev/serial/by-id/* 2>/dev/null | grep -qiE 'pico|rp2040|rp2350|micropython|2e8a'; then echo DOC_PICO_{nonce}:detected; "
         f"  elif ls /dev/ttyACM* >/dev/null 2>&1; then echo DOC_PICO_{nonce}:ttyacm; "
         f"  else echo DOC_PICO_{nonce}:missing; fi; "
+        f"  if command -v {py_q} >/dev/null 2>&1; then echo DOC_PY_{nonce}:present; else echo DOC_PY_{nonce}:missing; fi; "
         f"  if [ \"$NVMOD\" = 1 ] && command -v nvidia-smi >/dev/null 2>&1; then "
         f"    T=$(nvidia-smi --query-gpu=temperature.gpu --format=csv,noheader,nounits 2>/dev/null | head -n1 | tr -d '[:space:]'); "
         f"    [ -n \"$T\" ] && echo DOC_NVTEMP_{nonce}:$T; "
@@ -183,6 +185,7 @@ def _parse_probe_stdout(stdout: str, nonce: str, cimp_mod) -> dict[str, Any]:
         "nv_loaded": None,
         "gpus": [],
         "pico": "",
+        "bench_py": "",
         "nv_temp_c": None,
     }
     for raw in (stdout or "").splitlines():
@@ -211,6 +214,8 @@ def _parse_probe_stdout(stdout: str, nonce: str, cimp_mod) -> dict[str, Any]:
                 })
         elif ln.startswith(f"DOC_PICO_{nonce}:"):
             out["pico"] = ln.split(":", 1)[1].strip()
+        elif ln.startswith(f"DOC_PY_{nonce}:"):
+            out["bench_py"] = ln.split(":", 1)[1].strip()
         elif ln.startswith(f"DOC_NVTEMP_{nonce}:"):
             try:
                 out["nv_temp_c"] = float(ln.split(":", 1)[1].strip())
@@ -383,12 +388,11 @@ def _check_burnstate_readonly(cimp_mod, cp_mod, profile: str, eff: dict[str, Any
             next_step="Stop for an explicit owner decision; do NOT cold-boot until reviewed.",
             command=f"./cimp --profile {profile} burnstate show",
         )
-    susp = cp_mod._extract_suspect_list(bs) if hasattr(cp_mod, "_extract_suspect_list") else []
-    if susp:
+    fault = cp_mod.burn_fault_uncycled(cimp_mod, profile, bs)
+    if fault:
         return _make_check(
-            "burnstate", "Burnstate", PROBLEM,
-            "card marked SUSPECT after a previous fault",
-            next_step="Review the card in Stage 7 [S] before planning another burn.",
+            "burnstate", "Burnstate", PROBLEM, fault,
+            next_step="Leave the bench powered on. Copy the burn journal off the bench, then follow docs/walkthrough/RECOVERY.md.",
             command=f"./cimp --profile {profile} burnstate show",
         )
     vrs = cp_mod._extract_vr_list(bs) if hasattr(cp_mod, "_extract_vr_list") else []
@@ -405,6 +409,14 @@ def _check_burnstate_readonly(cimp_mod, cp_mod, profile: str, eff: dict[str, Any
             f"{len(vrs)} post-burn cold verification(s) owed",
             next_step="Run Stage 7 [C] Cold Cycle (if not yet cycled) then [V] Cold Verify.",
             command=f"./cimp --profile {profile} start",
+        )
+    susp = cp_mod._extract_susp_list(bs)
+    if susp:
+        return _make_check(
+            "burnstate", "Burnstate", PROBLEM,
+            "card marked SUSPECT after a previous fault",
+            next_step="Review the card in Stage 7 [S] before planning another burn.",
+            command=f"./cimp --profile {profile} burnstate show",
         )
     return _make_check("burnstate", "Burnstate", OK, "clean; no owed safety gates")
 
@@ -579,7 +591,9 @@ def run_doctor(
                         wsl_nat, wsl_nat_msg = False, ""
                 pmode_u = (eff.get("power") or "wol").strip().lower()
                 if wsl_nat and wsl_nat_msg:
-                    det_unreach = f"{bhost} unreachable ({probe.get('err') or 'no SSH answer'}); WSL NAT mode cannot see LAN MAC addresses"
+                    wsl_why = ("Linux has no network" if "without a network" in wsl_nat_msg
+                               else "WSL NAT mode cannot see LAN MAC addresses")
+                    det_unreach = f"{bhost} unreachable ({probe.get('err') or 'no SSH answer'}); {wsl_why}"
                     wake_hint = f"{wsl_nat_msg} Then re-run Doctor."
                     unreach_cmd = ""
                 else:
@@ -714,7 +728,14 @@ def run_doctor(
             checks.append(_make_check("pico", "Pico glitcher", NOT_CHECKED, "card family unknown"))
         else:
             pico_st = probe.get("pico") or ""
-            if pico_st in ("present", "detected", "ttyacm"):
+            if probe.get("bench_py") == "missing":  # nothing can talk to the Pico without it
+                checks.append(_make_check(
+                    "pico", "Pico glitcher", PROBLEM,
+                    "the bench has no Python at %s, so nothing can talk to the Pico" % eff.get("bench_py"),
+                    next_step="Set up the bench's Python.",
+                    command=f"./cimp --profile {prof_name} pico setup-host",
+                ))
+            elif pico_st in ("present", "detected", "ttyacm"):
                 checks.append(_make_check("pico", "Pico glitcher", OK, f"Pico serial device {pico_st}"))
             else:
                 checks.append(_make_check(

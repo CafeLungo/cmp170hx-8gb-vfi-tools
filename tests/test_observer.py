@@ -82,6 +82,17 @@ class TestBootEvidence(unittest.TestCase):
             self.assertEqual(snap["ssh_ready_seconds"], [])
             self.assertEqual(snap["counts"]["ssh_observed"], 2)
 
+    def test_a_run_that_ended_without_a_hold_is_not_shown_as_held(self):
+        for reason, want in (("GOLDILOCKS HELD", "HOLD"), ("unknown outcome: bench never came up: stop", "STOPPED"),
+                             ("unknown outcome: sequence exhausted, no hold (450 shots; SHOT CAP 450 reached) (bootrun exit 0)", "STOPPED"),
+                             ("unknown outcome: boot reuse: held or armed card state (HOLD:DSOV=0); refusing reuse and power cycle: stop", "HOLD")):
+            with self.subTest(reason=reason), tempfile.TemporaryDirectory() as td:
+                run = Path(td) / "aio-slow-20261226T180000"
+                run.mkdir()
+                (run / "run.log").write_text("######## RUN slow: slow x, card c1 2026-12-26T18:00:00\n"
+                                             f"######## RUN stopped: {reason} after 1 boots 18:01:00\n")
+                self.assertEqual(obs._scan_hunt(Path(td), "", None)[2]["run_status"], want)
+
     def test_december_preflight_reason_survives_new_controller_stamp(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -353,6 +364,7 @@ class TestObserverSinglePaneTelemetry(unittest.TestCase):
                 encoding="utf-8",
             )
 
+            good_shots = (run / "shots.jsonl").read_text(encoding="utf-8")
             snap = obs.scan(root)
             h = snap["hunt"]
             self.assertEqual(h["mode"], "turbo")
@@ -365,6 +377,13 @@ class TestObserverSinglePaneTelemetry(unittest.TestCase):
             self.assertEqual(h["kpis"]["no_effect"], 1)
             self.assertEqual(h["kpis"]["best_trough_mv"], 304)
             self.assertEqual(h["kpis"]["latest_temp_raw"], 360)
+            self.assertEqual(h["kpis"]["latest_temp_c"], 36.0)
+            self.assertEqual([x["temp_c"] for x in h["shots"]], [35.2, 35.5, 35.8, 36.0])
+            with (run / "shots.jsonl").open("a", encoding="utf-8") as fh:  # a broken sensor value is no temperature
+                fh.write('{"shot_n": 5, "ts": "2026-12-06T08:12:15Z", "v_mv": 370, "outcome": "under", "temp_raw": 1%s}\n' % ("0" * 400))
+            bad = obs.scan(root)["hunt"]
+            self.assertIsNone(bad["shots"][-1]["temp_c"])
+            (run / "shots.jsonl").write_text(good_shots, encoding="utf-8")
             self.assertEqual(h["kpis"]["shots_per_sec"], 1.5)
             self.assertEqual(snap["bench"]["card"], "c1")
             self.assertEqual(snap["bench"]["active_run"]["elapsed_s"], 12)
@@ -404,6 +423,7 @@ class TestObserverSinglePaneTelemetry(unittest.TestCase):
             self.assertEqual(h["kpis"]["holds"], 1)
             self.assertEqual(h["kpis"]["best_trough_mv"], 334)
             self.assertEqual(h["kpis"]["latest_temp_raw"], 355)
+            self.assertEqual(h["kpis"]["latest_temp_c"], 35.5)
             self.assertEqual(h["shots"][0]["phase"], "calibrate")
             self.assertEqual(h["shots"][1]["outcome"], "HOLD")
             self.assertEqual(snap["bench"]["bdf"], "0000:01:00.0")
@@ -588,6 +608,29 @@ class TestObserverSinglePaneTelemetry(unittest.TestCase):
                 "armed_boot_id": "12345678-aaaa-bbbb-cccc-1234567890ab", "ts": "2026-12-06T02:05:00Z",
             }), encoding="utf-8")
             self.assertEqual(obs.scan(root)["pipeline"]["current_stage"], 6)
+
+    def test_port_in_use_is_one_plain_sentence(self):
+        import contextlib
+        import errno
+        import io
+        import socket
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td, socket.socket() as busy:
+            busy.bind(("127.0.0.1", 0))
+            busy.listen(1)
+            port = busy.getsockname()[1]
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as cm:
+                obs.main(["--logs", td, "--port", str(port), "--reports", td])
+            self.assertEqual(cm.exception.code, 1)
+            self.assertIn("port %d is already in use" % port, err.getvalue())
+            self.assertIn("--port %d" % (port + 1), err.getvalue())
+            err_top = io.StringIO()
+            with contextlib.redirect_stderr(err_top), self.assertRaises(SystemExit), \
+                    mock.patch.object(obs, "ThreadingHTTPServer", side_effect=OSError(errno.EADDRINUSE, "in use")):
+                obs.main(["--logs", td, "--port", "65535", "--reports", td])
+            self.assertIn("--port 8767", err_top.getvalue())
 
     def test_redaction_and_readonly_no_model_http_mode(self):
         import http.client

@@ -665,8 +665,15 @@ def _infer_stage(snap: dict[str, Any], rec: dict[str, Any]) -> str:
         and pcie["boot_gen23_dis"] == 0
         and pcie["gen4_dis"] == 0
     )
+    # Either half of a PRI/RED pair already reads as "on", so a burn that stopped between the two halves looks finished:
+    # compare the raw rows.
+    rows = [int(str(v), 16) for v in (snap.get("rows_512") or ())]
+    pairs_ok = len(rows) < C.ROW_COUNT or all(
+        ((rows[t.pri_row] ^ rows[t.red_row]) >> t.burn_bit) & 1 == 0
+        for t in (C.COLUMN_TARGETS["row_remap"], C.COLUMN_TARGETS["fp64"])
+    )
     col_done = (
-        col["opt_sm_ttu_en"] == 0
+        pairs_ok
         and col["opt_sm_speed_select_dp"] == 0
         and (
             snap["ecc_lock"]["ecc_locked_11"]
@@ -684,7 +691,7 @@ def _infer_stage(snap: dict[str, Any], rec: dict[str, Any]) -> str:
         pci_sub = int(pci_sub_raw or 0)
     if sku_id == 0x20F1 and ff_done and pci_sub not in C.A100_40G_SUBSYS_ALLOWLIST:
         return "PASS1_VERIFIED_NEEDS_FLASH"
-    if ff_done and col_done:
+    if ff_done and col_done and not rec.get("pre_burn_clean_rows_512"):
         if rec.get("qualified_pass"):
             return "QUALIFIED_READY"
         return "BURNED_NEEDS_QUALIFY"

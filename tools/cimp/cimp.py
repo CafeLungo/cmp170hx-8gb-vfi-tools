@@ -1095,10 +1095,20 @@ def _running_under_wsl():
     return False
 
 
-def detect_wsl_nat_mode(bench_host="", *, is_wsl_override=None, ip_addr_stdout=None):
-    """Detect WSL2 default NAT networking where LAN MAC addresses are invisible (read-only; never edits .wslconfig).
+def _wsl_networking_mode():
+    """What `wslinfo --networking-mode` says ("mirrored", "nat", "none"), or "" when it cannot tell (read-only)."""
+    try:
+        p = subprocess.run(["wslinfo", "--networking-mode"], stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", timeout=3)
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return (p.stdout or "").strip().lower() if p.returncode == 0 else ""
 
-    Returns (is_wsl_nat_bool, advice_text).
+
+def detect_wsl_nat_mode(bench_host="", *, is_wsl_override=None, ip_addr_stdout=None):
+    """Detect WSL2 networking that cannot reach the bench: default NAT mode, where LAN MAC addresses are invisible, or
+    mirrored mode that failed to start and left Linux with no network at all (read-only; never edits .wslconfig).
+
+    Returns (is_wsl_network_problem_bool, advice_text).
     """
     if is_wsl_override is None and ip_addr_stdout is None and _lan_sweep_disabled():
         return False, ""
@@ -1145,6 +1155,12 @@ def detect_wsl_nat_mode(bench_host="", *, is_wsl_override=None, ip_addr_stdout=N
             continue
         ifaces.append((toks[1], iface))
     if not ifaces:
+        if _wsl_networking_mode() == "none":
+            return True, (
+                "Windows started Linux without a network: run `wsl --shutdown` in PowerShell, then open Ubuntu again "
+                "(first close programs you do not need, browsers above all). If it keeps happening, restart Windows and "
+                "see Step 2 of docs/WINDOWS.md."
+            )
         return False, ""
     if not all(ifc.ip in _WSL_NAT_NET for _dev, ifc in ifaces):
         return False, ""
@@ -1478,7 +1494,7 @@ def find_bench_by_mac(profile, eff, cards, update_config=False):
         det_nf = "no live ARP/neighbor entry for MAC %s" % (", ".join(search_macs))
         wsl_nat, wsl_nat_msg = detect_wsl_nat_mode((eff.get("bench_host") or "").strip())
         if wsl_nat and wsl_nat_msg:
-            det_nf = "%s; %s" % (det_nf, wsl_nat_msg)
+            det_nf = "%s (%s)" % (wsl_nat_msg, det_nf)
         return {
             "ok": False, "mac": primary_mac, "searched_macs": search_macs, "candidates": [],
             "detail": det_nf, "wsl_nat": bool(wsl_nat),
@@ -1825,7 +1841,7 @@ def run_checks(profile, eff, cards):
                 % eff["bench_py"],
             )
         else:
-            res("bench python present", False, eff["bench_py"])
+            res("bench python present", False, "%s not found on the bench (fix: `cimp pico setup-host` makes it)" % eff["bench_py"])
         node_tok = next((x for x in out if x == "nonode" or x.startswith("node:")), None)
         if node_tok is None:
             res("bench node present", None, "not reported")
@@ -4815,6 +4831,9 @@ def cmd_cycle(a):
         force_partial_used = True
         force_partial_typed = ans
     elif not getattr(a, "yes", False):
+        fault_note = cp.burn_fault_uncycled(self_mod, a.profile, cp.load_burnstate(self_mod, a.profile, cfg=eff))
+        if fault_note:
+            print("WARNING: " + fault_note)
         if not (sys.stdin.isatty() and sys.stdout.isatty()):
             print("REFUSED: cimp cycle requires an interactive terminal (TTY); run it yourself on a TTY and type "
                   "CYCLE (--yes is owner-only and must never be used by agents or scripts)")

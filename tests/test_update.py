@@ -630,6 +630,27 @@ class TestAstraReviewRegressions(unittest.TestCase):
         self.assertFalse(st_pre.update_applied)
         self.assertGreaterEqual(scr_pre.read_count, 1)
 
+        # Ctrl-C while git may be moving the files: close, never keep running the old code on them
+        st_ki, scr_ki = _make_state(), _FakeScr([ord("q")])
+        with mock.patch.object(ui.curses, "noecho"), \
+             mock.patch.object(ui.curses, "cbreak"), \
+             mock.patch.object(ui.curses, "curs_set"), \
+             mock.patch.object(ui.curses, "flushinp"), \
+             mock.patch.object(ui.curses, "endwin"), \
+             mock.patch.object(ui, "_init_colors", return_value={"hdr": 0, "dim": 0, "sel": 0, "green": 0, "cyan": 0, "bar": 0, "yellow": 0, "red": 0, "title": 0}), \
+             mock.patch.object(ui, "_ui_tick"), \
+             mock.patch.object(ui, "_draw_header_and_footer", return_value=(3, 26)), \
+             mock.patch.object(ui, "_draw_stage1"), \
+             mock.patch.object(ui, "_set_bracketed_paste"), \
+             mock.patch.object(ui, "_call_prompt", return_value="UPDATE"), \
+             mock.patch.object(ui.cupd, "apply_update", side_effect=KeyboardInterrupt()), \
+             mock.patch("builtins.input", return_value=""):
+            try:
+                rc_ki = ui._curses_loop(scr_ki, st_ki)
+            except KeyboardInterrupt:
+                self.fail("Ctrl-C during an update escaped")
+        self.assertEqual((rc_ki, st_ki.update_applied, scr_ki.read_count), (2, True, 0))
+
 
     def test_merge_timeout_in_post_merge_hook_exits_tui_with_failure(self):
         """P1: a slow post-merge hook timing out AFTER git advanced HEAD must raise checkout_changed/uncertain and exit _curses_loop with rc=2."""

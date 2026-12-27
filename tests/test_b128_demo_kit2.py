@@ -386,6 +386,45 @@ class TestCompactFirstScreenTelemetryAndStallHold(unittest.TestCase):
         self.assertIsNone(step)
         self.assertIn("STALL DSOV0 HELD", text)
 
+    def test_hunt_stop_reasons_reach_the_screen(self) -> None:
+        """bootrun's own reason, whatever its exit code; before, all but rc 3 ended as 'bootrun exit N'."""
+        import cimp_ui as ui  # noqa: E402
+        cases = (
+            (16, "TEMP GATE FAILED: temp_raw 455 did not reach TMIN 350 within TCAP 900s: no shot", "TEMP GATE FAILED", "Temp gate"),
+            (5, "DIE ID MISMATCH or unreadable: stop", "DIE ID MISMATCH", "Stage 1 [R]"),
+            (1, "bench never came up: stop", "bench never came up", "if its power light is off, press its power button"),
+            (255, "client_loop: send disconnect: Broken pipe", "connection to the bench was lost", "Leave the power on: the link to the bench was lost"),
+            (4, "PLAN SHA MISMATCH: stop", "PLAN SHA MISMATCH", "[Bksp] to Stage 3 [S]"),
+            (3, "boot reuse: held or armed card state (HOLD:EN_SW=0x00000001); refusing reuse and power cycle: stop",
+             "HOLD:EN_SW", "Leave the power on: the card on the bench is held or armed"),
+            (2, "unknown card 'die_x': define card_die_x in bench.conf", "card die_x has no locked plan yet", "[Bksp] to Stage 3 [S]"),
+            (7, "RESULT: PARK FAILED after adaptive run: rail 693 mV is not stock (runner rc 7)", "rail 693 mV is not stock (bootrun exit 7)", "inspect"),
+            (7, "POWER STILL ON: stop", "POWER STILL ON (bootrun exit 7)", "inspect"),
+            (3, "HOST GUARD: no Pico serial port at /dev/serial/by-id/usb-x: stop", "HOST GUARD: no Pico serial port", "reseat its USB cable"),
+            (3, "HOST GUARD: expected exactly one 10de:20c2 card (or 10de:20b5), found 0: stop", "found 0", "does not see the card"),
+            (3, "HOST GUARD: no PCI device 0000:01:00.0: stop", "no PCI device", "does not see the card"),
+            (3, "HOST GUARD: expected exactly one 10de:20c2 card (or 10de:20b5), found 2: stop", "found 2", "inspect"),
+            (3, "HOST GUARD: the nvidia module is loaded: stop", "the nvidia module is loaded", "[7], then [C] for a clean boot"),
+            (3, "boot reuse: unsafe or ambiguous bench state (STOP:driver_loaded); refusing power cycle: stop", "STOP:driver_loaded",
+             "[7], then [C] for a clean boot"),
+            (3, "boot reuse: unsafe or ambiguous bench state (STOP:cmdline); refusing power cycle: stop", "STOP:cmdline",
+             "[7], then [C] for a clean boot"),
+            (3, "boot reuse: unsafe or ambiguous bench state (STOP:no_device=0000:01:00.0); refusing power cycle: stop", "STOP:no_device",
+             "does not see the card"),
+            (3, "boot reuse: unsafe or ambiguous bench state (STOP:gpu_count=2); refusing power cycle: stop", "STOP:gpu_count=2", "inspect"),
+            (9, "RESULT: see log (runner rc 9)", "bootrun exit 9", "inspect"),
+        )
+        for rc, line, want, advice in cases:
+            with self.subTest(rc=rc):
+                what, step, text = gh.classify_boot("== boot 1\n%s\n" % line, rc)
+                self.assertEqual((what, step), ("unknown", None))
+                self.assertIn(want, text)
+                self.assertIn(advice, ui._explain_hunt_exit(3, text))
+                if advice.startswith("Leave the power on"):  # the card may be held: never send the reader to a power cycle
+                    self.assertNotRegex(ui._explain_hunt_exit(3, text), r"\[[7C]\]")
+        # an outcome the runner reported itself still wins over these lines
+        self.assertEqual(gh.classify_boot("STOPPED: signal received\nbench never came up: stop\n", 17)[0], "stopped")
+
 
 
 class TestCycleWakeRecoveryWindowsAndWolUi(unittest.TestCase):
@@ -723,6 +762,20 @@ class TestCycleWakeRecoveryWindowsAndWolUi(unittest.TestCase):
         # WSL mirrored or mixed LAN -> not flagged
         self.assertEqual(cimp_mod.detect_wsl_nat_mode("192.0.2.79", is_wsl_override=True, ip_addr_stdout=mirrored_out), (False, ""))
         self.assertEqual(cimp_mod.detect_wsl_nat_mode("192.0.2.79", is_wsl_override=True, ip_addr_stdout=mixed_out), (False, ""))
+        # Mirrored mode that failed to start leaves no interface at all: say so. Merely unplugged (still mirrored) -> not flagged
+        for mode, flagged in (("none", True), ("mirrored", False), ("", False)):
+            with mock.patch.object(cimp_mod, "_wsl_networking_mode", return_value=mode):
+                hit, msg_n = cimp_mod.detect_wsl_nat_mode("192.0.2.79", is_wsl_override=True, ip_addr_stdout="")
+            self.assertEqual(hit, flagged, mode)
+            self.assertEqual("without a network" in msg_n and "wsl --shutdown" in msg_n, flagged, mode)
+        with tempfile.TemporaryDirectory() as td:
+            fake = Path(td) / "wslinfo"
+            for out, code, mode in (("Mirrored\\r\\n", 0, "mirrored"), ("none\\n", 0, "none"), ("none\\n", 1, ""), ("\\377\\376none", 0, None)):
+                fake.write_text("#!/bin/sh\nprintf '%s'\nexit %d\n" % (out, code), encoding="utf-8")
+                fake.chmod(0o755)
+                with mock.patch.dict(os.environ, {"PATH": td + os.pathsep + os.environ.get("PATH", "")}):
+                    got = cimp_mod._wsl_networking_mode()
+                self.assertTrue(got not in ("none", "mirrored", "nat") if mode is None else got == mode, (out, code, got))
         # Non-WSL Linux with 172.x -> not flagged
         self.assertEqual(cimp_mod.detect_wsl_nat_mode("192.0.2.79", is_wsl_override=False, ip_addr_stdout=nat_out), (False, ""))
         # WSL NAT when bench itself is on the same 172.26.112.0/20 subnet -> not flagged

@@ -187,6 +187,7 @@ power_cycle() {
         return 8
       }
     fi
+    [ "$i" = 8 ] && echo "No answer yet. If the bench power light is off, press its power button now; still waiting here."
     if [ "$power" != ipmi ] && [ "$i" = 30 ]; then wol_used=$(wol) || wol_used=""; echo "no wake after 150 s: resent Wake-on-LAN${wol_used:+ via $wol_used}"; fi
     sleep 5
   done

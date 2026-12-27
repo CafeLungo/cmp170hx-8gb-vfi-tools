@@ -62,6 +62,12 @@ Switching WSL2 to **mirrored networking** shares Windows's real network interfac
    ```
    **What you should see:** Your Windows laptop's real local network address on the same subnet as your bench (for example `192.0.2.20/24`), not only an internal `172.x.x.x` address.
 
+**If WSL says `Failed to configure network (networkingMode Mirrored), falling back to networkingMode None`:** Ubuntu then has no network at all and CiMP cannot find your bench. Mirrored mode needs one free block of about 4,100 Windows port numbers, and a PC with many programs open can run out.
+
+- Right now: close programs you do not need (browsers and game launchers hold the most), run `wsl --shutdown` in PowerShell, and open Ubuntu again. If that does not help, restart Windows and open Ubuntu first.
+- If it keeps coming back: run `wsl --update` in PowerShell, then `wsl --version`. WSL 3.0.5 and newer also makes do with a smaller block.
+- Still coming back: run `netsh int ipv4 show dynamicport tcp` in PowerShell. The normal Windows answer is start port `49152` and `16384` ports. If yours starts much lower, for example at `1024`, programs are spread over the whole range and WSL often finds no free block. [WSL issue 41812](https://github.com/microsoft/WSL/issues/41812) describes this and how to put the normal range back.
+
 Notes for smooth bench networking:
 - Set your bench or travel router network profile in Windows Settings (**Network & internet**) to **Private** so Windows Firewall does not block local SSH or Wake-on-LAN replies.
 - Disconnect any full-tunnel VPN while running bench commands so traffic to the local LAN does not disappear down the VPN tunnel.
@@ -130,6 +136,22 @@ Optional safe first test (zero hardware required):
 ## Step 5: Connect to your bench with `./cimp setup`
 
 Make sure your Linux bench is powered on, booted into its driverless boot entry, and connected to the same router or switch as your Windows laptop.
+
+### First, let your laptop log in to the bench
+
+CiMP logs in to the bench as `root` with an SSH key. You do this once per laptop. In the lines below, replace `you` with the user name you made when you installed Linux on the bench, and `192.0.2.10` with the bench's address (on the bench, `ip -4 addr` shows it). Inside Ubuntu on the laptop, run them one at a time:
+
+```bash
+[ -f ~/.ssh/id_ed25519 ] || ssh-keygen -t ed25519 -N "" -f ~/.ssh/id_ed25519
+ssh -t you@192.0.2.10 "sudo mkdir -p -m 700 /root/.ssh && echo '$(cat ~/.ssh/id_ed25519.pub)' | sudo tee -a /root/.ssh/authorized_keys"
+ssh -o BatchMode=yes root@192.0.2.10 true && echo "key works"
+```
+
+The second line asks for your password on the bench, first to log in and then for `sudo`, and prints the one key it added: this laptop's. The first time, SSH also shows the bench's fingerprint. Run `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` on the bench itself, and answer `yes` only if both show the same `SHA256:` text.
+
+**What you should see:** `key works`. If the second line says `Connection refused`, run `sudo apt install -y openssh-server` on the bench and try again. If the last line says `Permission denied` and this laptop already had a key with a passphrase, make CiMP its own key: run the three lines again with `cimp_ed25519` in place of `id_ed25519`, put `-i ~/.ssh/cimp_ed25519` after `ssh` in the last line, and enter `~/.ssh/cimp_ed25519` when setup asks for the SSH private key path.
+
+### Then run the guided setup
 
 Inside Ubuntu, run:
 

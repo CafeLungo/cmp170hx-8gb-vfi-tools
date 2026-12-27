@@ -285,8 +285,8 @@ prints `No conflicting bench-state files found on disk` and still shows its full
 ### KI-29 (LOW): an unsynced plan costs a power cycle
 
 **What happens.** `cimp hunt run --execute` with a plan registered as `synced=no` power-cycles the bench and only then
-stops with `PLAN SHA FAILED (bench hash): stop` and `RUN: stopped: unknown outcome: bootrun exit 4`; the hunter itself
-exits 3. A hunter exit 4 would mean a hold, so the two 4s are easy to mix up.
+stops with `PLAN SHA FAILED (bench hash): stop` and `RUN: stopped: unknown outcome: PLAN SHA FAILED (bench hash)
+(bootrun exit 4)`; the hunter itself exits 3. A hunter exit 4 would mean a hold, so the two 4s are easy to mix up.
 
 **Workaround.** Sync the approved plan before `--execute` (Stage 3 `[S]`, or `cimp plan ... --register --sync-bench`).
 Read `PLAN SHA FAILED`, not the number. (S9 A7)

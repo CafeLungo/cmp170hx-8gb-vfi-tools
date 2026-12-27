@@ -10493,6 +10493,30 @@ class TestTenGbWorkflowFixesAndRecovery(unittest.TestCase):
             self.assertTrue(rec["qualified_pass"])
             self.assertEqual(rec["stage"], "QUALIFIED_READY")
 
+            # A real finished card reads opt_sm_ttu_en = 1: no plan can ever burn that bit, so it must not count as unfinished
+            base = {
+                "dsov": 0, "sku_id": 0x20F1, "sm_speed_full": True, "pci": {"subsys_device": next(iter(C.A100_40G_SUBSYS_ALLOWLIST))},
+                "pcie": {"gen3_dis": 0, "boot_gen3_dis": 0, "boot_gen23_dis": 0, "gen4_dis": 0},
+                "column_live": {"opt_sm_ttu_en": 1, "opt_sm_speed_select_dp": 0, "opt_ecc_en": 1, "opt_row_remapper_en": 1},
+                "ecc_lock": {"ecc_locked_11": False}, "rir": {"spent": True},
+            }
+            self.assertFalse([n for n, t in C.COLUMN_TARGETS.items() if t.opt_reg == C.OPT_REGS["opt_sm_ttu_en"]])
+            self.assertEqual(IN._infer_stage(base, {}), "BURNED_NEEDS_QUALIFY")
+            self.assertEqual(IN._infer_stage(base, {"qualified_pass": True}), "QUALIFIED_READY")
+            # the recovery of an interrupted burn is still open: not finished
+            self.assertEqual(IN._infer_stage(base, {"pre_burn_clean_rows_512": ["0x00000000"]}), "GATE_OPEN_READY_TO_PLAN")
+            for key, val in (("opt_ecc_en", 0), ("opt_row_remapper_en", 0), ("opt_sm_speed_select_dp", 1)):
+                todo = dict(base, column_live=dict(base["column_live"], **{key: val}))
+                self.assertEqual(IN._infer_stage(todo, {}), "GATE_OPEN_READY_TO_PLAN", key)
+            # One half of a PRI/RED pair already flips the live bit, but the planner refuses such a card: not finished
+            for name, tgt in ((n, C.COLUMN_TARGETS[n]) for n in ("fp64", "row_remap")):
+                for halves, stage in (
+                    ((), "BURNED_NEEDS_QUALIFY"), ((tgt.pri_row, tgt.red_row), "BURNED_NEEDS_QUALIFY"),
+                    ((tgt.pri_row,), "GATE_OPEN_READY_TO_PLAN"), ((tgt.red_row,), "GATE_OPEN_READY_TO_PLAN"),
+                ):
+                    rows = [f"0x{(1 << tgt.burn_bit) if r in halves else 0:08X}" for r in range(C.ROW_COUNT)]
+                    self.assertEqual(IN._infer_stage(dict(base, rows_512=rows), {}), stage, (name, halves))
+
             # Subsequent failing qualify clears qualified_pass back to False
             sim.set_fault(bdf, "leaky-idle", watts=88.0)
             q_fail = Q.qualify_fleet(ws, target_bdf=bdf, skip_vram=False, min_pcie_gen=1, min_pcie_width=1)

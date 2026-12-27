@@ -126,30 +126,58 @@ Go one step at a time, and say what each step is for. Confirm each before moving
    - the machine you run on, with ssh by key to the bench host as root;
    - power control: Wake-on-LAN, IPMI, or the person at the power button (`POWER=manual`).
    The wiring and the parts are on the cmp.wiki method page linked in `README.md`.
-2. **Firmware.** Apply `firmware/*.patch` to pico-ga100vfi at `e1ebd97`, build and flash push3 (`firmware/README.md`,
-   `docs/PUSH3.md`; mind the BOOTSEL trap there). The status line must show `fw=lab-psr1-push3` (`-debug` on a debug
-   build, which `--trace` needs).
-3. **Bench host.** A venv with the patched `ga100vfi` host package, per "Setup" in `README.md`.
-4. **CiMP.** Either run `./cimp config` with the person answering, or ask them for the values and run
-   `./cimp config --yes --set KEY=VALUE ...` (`docs/CIMP.md` lists every key). Set `bench_py` to the full path of the
-   venv's python on the bench host (README's Setup makes `~/vfi-venv`; cimp's default is `/opt/vfi/venv/bin/python`).
-   The default temperature gate, `tmin_c` 39.5 to `tstart_c` 40.6 C, is close to the band card E's overlap runs used
-   (`docs/OVERLAP_EDGE.md`), not a rule: read the card's idle READ_TEMP1 (`tools/runner/preflight.py` on the bench
-   prints it raw; cimp's C is raw / 10) and set a band the person's room and fan can reach, or every boot waits
-   `tcap_s` and ends with exit 16. Then `./cimp config --test` until it is all green; explain any failure in plain
-   words and what to do about it.
-5. **The card.** On a cold boot, on the bench host, run `tools/vfi_snap.py --bdf <bdf>` with the venv's python (it needs
+2. **CiMP.** Have the person run `./cimp setup` at their own keyboard: it finds the bench, shows its host key for them
+   to confirm, sets up power control and saves the profile. Or ask them for the values and run
+   `./cimp config --yes --set KEY=VALUE ...` (`docs/CIMP.md` lists every key). `./cimp demo` shows the whole workflow
+   without hardware, and `./cimp doctor` names one next step whenever something does not work.
+3. **Bench host.** `./cimp pico setup-host` makes a venv with the patched `ga100vfi` host package on the bench. The next
+   step uses that Python, so do this one first. An Ubuntu or Debian bench needs the `python3-venv` package for it. If
+   the person made a venv by hand (README's "Setup" makes `~/vfi-venv`), set `bench_py` to the full path of its python;
+   cimp's default is `/opt/vfi/venv/bin/python`.
+4. **Firmware.** `./cimp pico flash` checks the push3 file, flashes the Pico and reads its version line back; the person
+   has to hold BOOTSEL when it asks. `./cimp pico list` shows the `--board` names; the default is `pico2_w`. With a card
+   in the bench it refuses, because the Pico's pins move during a flash: ask the person to take the card out (bench off
+   first) or to lift the wires off it, and add `--card-parked` only after they tell you that is done. `--trace` needs
+   the debug build instead. It runs the Pico above its rated core voltage and has no ready-made file: ask the person
+   first, then follow the debug build section of `docs/PICO_FLASH.md`. By hand, only if `./cimp pico flash` does not
+   work: apply `firmware/*.patch` to pico-ga100vfi at `e1ebd97`, build and flash push3 (`firmware/README.md`,
+   `docs/PUSH3.md`; mind the BOOTSEL trap there). Either way the status line must show `fw=lab-psr1-push3` (`-debug` on
+   a debug build).
+   Then `./cimp config --test` until it is all green; explain any failure in plain words and what to do about it.
+5. **The card.** For a card that has no label yet: on a cold boot,
+   `./cimp plan --snap --card <new label> --yes --register --sync-bench --brief` reads the card, works out the default
+   plan, registers the card and copies the plan to the bench. It burns nothing. Show the person the brief. Do not run it
+   for a label that already has a reviewed plan: it would replace that plan.
+   By hand: run `tools/vfi_snap.py --bdf <bdf>` on the bench host with the venv's python (it needs
    `tools/vfi_common.py` next to it; `bootrun.sh` copies both to `BENCH_DIR` on every run, and a cold card needs
    `setpci -s <bdf> COMMAND=0x0002` first, as the tool tells you: that write turns memory decode on; it is not a
-   link retrain, which rule 4 still forbids). It prints the GPC mask and the SM line. Register the card: `./cimp config --set card.<label>.tag="card X" --set card.<label>.gpc=0x... --set
+   link retrain, which rule 4 still forbids). It prints the GPC mask and the SM line. Register the card:
+   `./cimp config --set card.<label>.tag="card X" --set card.<label>.gpc=0x... --set
    "card.<label>.smc=SM now=.. ceiling=.."`. If they have a reviewed burn plan, also `plan_local`, `plan_remote`,
    `plan_files` and `die_dump` (the 512-row dump the plan was made from).
-6. **Where to start.** Run `./cimp hunt strategy` and read it. Then choose:
-   - a stock card (`SM now=70`): the community train, `./cimp hunt train`, capped at one or two hundred shots, then
-     the phases in order (`readmap`, `init`, `slow`, `overlap` on push3);
-   - an already-burned card that needs one more record (`SM now` above 70): the single slow dip,
+   Then the temperature gate. The default, `tmin_c` 39.5 to `tstart_c` 40.6 C, is close to the band card E's overlap
+   runs used (`docs/OVERLAP_EDGE.md`), not a rule: read the card's idle temperature with
+   `./cimp watch --once --live-temp` and set a band the person's room and fan can reach, or every boot waits `tcap_s`
+   and ends with exit 16.
+6. **Where to start.**
+   - A stock card (the snapshot line says `SM now=70`; the brief counts the same card as 74): the adaptive search
+     `./cimp start` uses. It homes in on this card's own voltage instead of replaying another card's shots; on
+     2026-12-26 a stock card held on its second boot. The plan needs the card's die ID to carry what it learned from one
+     boot to the next. Without it, every boot starts from zero:
+
+     ```sh
+     DIE=$(python3 -c 'import sys; sys.path.insert(0, "tools/cimp"); import cimp_plan as cp
+     print(cp.verified_die_id_sha256(sys.argv[1]))' <plan_local>/<die_dump>)
+     ./cimp hunt adaptive --mode trough --die-id-sha256 "$DIE" --out plan.json
+     ```
+
+     `./cimp config --show` lists `plan_local` and `die_dump` for the card. An empty `DIE` means the dump could not be
+     read. `./cimp start` also passes `--on-poison continue` to `./cimp hunt run`: ask the person first (rule 5).
+   - An already-burned card that needs one more record (`SM now` above 70 on the snapshot line): the single slow dip,
      `./cimp hunt slow --v 381,375,368,362,356 --s1-from -55 --s1-to -55 --reps 3 --continue-sent0 --poison-reset
      --out g23.json` (without `--out` the hunter prints the plan's summary and writes no file).
+   - If neither gets there, read `./cimp hunt strategy`: the community train, `./cimp hunt train`, capped at one or two
+     hundred shots, then the phases in order (`readmap`, `init`, `slow`, `overlap` on push3).
 
 ## The loop
 
@@ -172,7 +200,7 @@ Exit codes of `./cimp hunt run` (the hunter):
 | 0 | plan done, nothing held (or a dry run) | tally, plan the next phase |
 | 1 | cimp refused to start (the profile is incomplete) | fix the profile; `./cimp config --test` |
 | 2 | plan refused (an illegal step, or shoot-through without `--owner-ok-shoot-through`) | fix the plan, or ask the person |
-| 3 | stopped: poison (default), a latch, a mistimed shot, no dip, `--max-boots`, a STOP file, or a launcher stop | read the last `RUN:` line and the boot's output; a launcher stop reads `unknown outcome: bootrun exit N`, with N from the second table |
+| 3 | stopped: poison (default), a latch, a mistimed shot, no dip, `--max-boots`, a STOP file, or a launcher stop | read the last `RUN:` line and the boot's output; a launcher stop reads `unknown outcome:` and the boot's own reason, most often ending in `(bootrun exit N)`, with N from the second table |
 | 4 | a frame is held: a goldilocks, or a DSOV-0 partial or stall frame | "On a hold" for a goldilocks; for a partial or stall frame stop and report |
 
 The run directory holds `run.log` (one line per boot and its `RESULT`/`TIPPED`/hold lines) and, per boot,
@@ -285,7 +313,7 @@ run log. Keep the journal on the person's machine; it can hold card identities.
 | `tools/ten_gb/`, `docs/TEN_GB.md` | 10 GB CMP 170HX (`10de:2082`) Software AIO engine (no Pico), 6-stage TUI, `/var/lib/cimp/` host-global safety gates, and `./cimp diag` qualification reference for both 8 GB and 10 GB cards |
 | `tools/mem/`, `docs/HBM_BAD_BLOCKS.md` | SHA-256-pinned `memtest_vulkan` v0.5.0 runner + IFTTT loop (`./cimp mem run`), 6-stack HBM2e topology (`./cimp mem topo`), and 64 KiB page-retirement planner alongside native A100 Hardware Row Remapper |
 | `docs/ALLSPARK.md` | Community-compiled CMP 170HX to A100 conversion and fuse-burn reference |
-| `docs/CIMP.md` | every `cimp` command (`start`, `config`, `watch`, `hunt`, `plan`, `burn`, `cycle`, `burnstate`, `10g`, `diag`, `mem`, `a100`, `media`, `observe`, `pico`, `telemetry`, `support-bundle`), settings, profiles, and TUI reference |
+| `docs/CIMP.md` | every `cimp` command (`start`, `demo`, `setup`, `doctor`, `version`, `update`, `config`, `watch`, `hunt`, `plan`, `burn`, `cycle`, `burnstate`, `10g`, `diag`, `mem`, `a100`, `media`, `observe`, `pico`, `telemetry`, `support-bundle`), settings, profiles, and TUI reference |
 | `docs/SWEET_SPOT.md` | the search strategy with worked examples (cards G and H) |
 | `docs/OVERLAP_EDGE.md`, `docs/PUSH3.md` | the push3 overlap shot (card E) and how to flash push3 |
 | `docs/RUNNER.md` | the runner and the launchers by hand |

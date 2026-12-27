@@ -1708,6 +1708,17 @@ class TestBootrunNocycleAutoExecution(unittest.TestCase):
             self.assertIn("HOLD:EN_SW=0x00000001", out2)
             self.assertEqual(info2["bar0_reads"], ["OPEN_BAR0", "RD 0x820000", "RD 0x820040"])
 
+        # DISCARD HOLD power-cycles an unburned hold away, and nothing else that is refused above
+        for kw, cycled in (
+            ({"bar0_regs": {0x820084: 0}}, True),
+            ({"bar0_regs": {0x820040: 1, 0x820084: 0}}, False),
+            ({"bar0_regs": {0x820084: 2}}, False),
+            ({"probe_ssh_rc": 255}, False),
+        ):
+            with self.subTest(kw=str(kw)), tempfile.TemporaryDirectory() as td:
+                rc3, out3, info3 = self._run_bootrun_auto(Path(td), extra_env={"CIMP_DISCARD_HOLD": "1"}, **kw)
+                self.assertEqual((rc3 == 0, info3["cycled"]), (cycled, cycled), out3)
+
     def test_post_temp_driver_reconfig_override_or_taint_marker_forces_cold_cycle_never_breaks_hold(self):
         # Loading nvidia.ko (--temp-driver memtest/media) writes RECONFIG_OVERRIDE=0xff across GPCs,
         # shifting TPC_STATUS/SM count and tainting the boot. NOCYCLE=auto MUST cold-cycle when DSOV=1/EN_SW=0,
@@ -2254,7 +2265,7 @@ class TestAdaptiveAndHunterHardening(unittest.TestCase):
                 fake_br,
                 "#!/bin/bash\n"
                 "n=$(cat \"$FAKE_DIR/n\" 2>/dev/null || echo 0); echo $((n+1)) > \"$FAKE_DIR/n\"\n"
-                "echo \"${NOCYCLE:-unset} ${STALL_RESET_MAX:-unset} ${CIMP_CYCLE_CAUSE:-unset}\" >> \"$FAKE_DIR/calls.txt\"\n"
+                "echo \"${NOCYCLE:-unset} ${STALL_RESET_MAX:-unset} ${CIMP_CYCLE_CAUSE:-unset} ${CIMP_DISCARD_HOLD:-unset}\" >> \"$FAKE_DIR/calls.txt\"\n"
                 "exec %r -c 'import json,sys; b=json.load(open(sys.argv[1]))[int(sys.argv[2])]; sys.stdout.write(b[\"out\"]); sys.exit(b[\"rc\"])' \"$FAKE_DIR/boots.json\" \"$n\"\n"
                 % sys.executable,
             )
@@ -2295,6 +2306,13 @@ class TestAdaptiveAndHunterHardening(unittest.TestCase):
             self.assertEqual(rc2, 4, out2)
             self.assertEqual([g[0] for g in got2], ["0", "0"])
             self.assertEqual([g[2] for g in got2], ["force_option", "followup_policy"])
+
+        # Only this launch's own --discard-hold counts, and only for boot 1: the hold it finds later is never discarded
+        for extra, want in (([], ["0", "0", "0"]), (["--discard-hold"], ["1", "0", "0"])):
+            with tempfile.TemporaryDirectory() as td:
+                _rc, out_d, got_d = _drive_hunter(Path(td), boots_3, extra_args=extra, extra_env={"CIMP_DISCARD_HOLD": "1"})
+                self.assertEqual([g[3] for g in got_d], want, out_d)
+                self.assertEqual([g[0] for g in got_d], ["auto", "0", "0"], out_d)
 
         with tempfile.TemporaryDirectory() as td:
             rc3, out3, got3 = _drive_hunter(Path(td), boots_3[2:], extra_env={"NOCYCLE": "0"})

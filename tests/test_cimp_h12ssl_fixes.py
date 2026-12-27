@@ -193,6 +193,102 @@ class TestH12sslBenchFixes(unittest.TestCase):
                 else:
                     self.assertTrue(any("--break-system-packages --no-build-isolation" in ln for ln in lines), f"missing ga100vfi --break-system-packages fallback: {lines}")
 
+    def test_setup_host_makes_the_bench_python_only_when_it_is_missing(self) -> None:
+        """A new bench has no venv at bench_py: setup-host makes it. A Python that is there is left alone, a bench
+        without python3-venv gets one clear next step and no half-made venv, and a system path is never made a venv."""
+        real_run = subprocess.run
+
+        def _no_git(cmd, *a, **kw):
+            if isinstance(cmd, list) and cmd[0] == "git":
+                if cmd[1] == "clone":
+                    (Path(cmd[-1]) / "host").mkdir(parents=True)
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            return real_run(cmd, *a, **kw)
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            calls, stub, staged = tmp / "calls.log", tmp / "bin", tmp / "staged.tar.gz"
+            stub.mkdir()
+            q = shlex.quote
+            (tmp / "venv_py").write_text('#!/bin/sh\necho "venv $*" >> %s\n' % q(str(calls)), encoding="utf-8")
+            (stub / "python3").write_text(
+                '#!/bin/sh\necho "system $*" >> %s\n'
+                'if [ "$1" = "-c" ]; then exit "${NO_ENSUREPIP:-0}"; fi\n'
+                'if [ "$1 $2" = "-m venv" ]; then mkdir -p "$3/bin" && cp %s "$3/bin/python" && chmod 755 "$3/bin/python"; exit; fi\n'
+                'exit 9\n' % (q(str(calls)), q(str(tmp / "venv_py"))), encoding="utf-8")
+            (stub / "python3").chmod(0o755)
+
+            def _setup(py: str, **extra) -> tuple[str, str]:
+                """Run setup-host with its shell script really executed; returns (what CiMP said, the commands run)."""
+                said: list[str] = []
+
+                class _Ctx:
+                    local = False
+                    bench_py = py
+                    host_label = "bench.test"
+
+                    def stage_file(self, src, dst, expected_sha256=""):
+                        staged.write_bytes(Path(src).read_bytes())
+
+                    def run_sh(self, sh, timeout=30.0):
+                        import re as _re
+                        sh = _re.sub(r"/tmp/cimp-ga100vfi-host-\d+\.tar\.gz", str(staged), sh)
+                        env = dict(os.environ, PATH=str(stub) + os.pathsep + os.environ["PATH"], **extra)
+                        return real_run(["bash", "-s"], input=sh, capture_output=True, text=True, env=env)
+
+                calls.write_text("", encoding="utf-8")
+                ok = {"ga100vfi": {"installed": True, "has_poison_guard": True, "has_aligned_wr32": True, "detail": "ok"}}
+                with mock.patch.object(cpico, "probe_target", return_value=ok), \
+                     mock.patch.object(cpico.subprocess, "run", side_effect=_no_git):
+                    try:
+                        cpico.setup_host_package(_Ctx(), log_fn=said.append)
+                    except RuntimeError as e:
+                        said.append("ERROR %s" % e)
+                return "\n".join(said), calls.read_text(encoding="utf-8")
+
+            new = tmp / "opt" / "venv"
+            said, ran = _setup(str(new / "bin" / "python"))
+            self.assertIn("Made a new Python venv on the bench: %s" % new, said)
+            self.assertIn("system -m venv %s\n" % new, ran)
+            self.assertIn("venv -m pip install --no-build-isolation", ran)
+            self.assertNotIn("ERROR", said)
+
+            said, ran = _setup(str(new / "bin" / "python"))
+            self.assertNotIn("-m venv", ran)
+            self.assertNotIn("Made a new", said)
+            self.assertNotIn("ERROR", said)
+
+            other = tmp / "opt" / "other"
+            said, ran = _setup(str(other / "bin" / "python3"), NO_ENSUREPIP="1")
+            self.assertIn("apt install python3-venv", said)
+            self.assertNotIn("-m venv", ran)
+            self.assertFalse(other.exists(), "a failed try must not leave half a venv behind")
+
+            said, ran = _setup("/usr/bin/python9.9")
+            self.assertIn("ERROR", said)
+            self.assertNotIn("-m venv", ran)
+
+    def test_pico_commands_name_setup_host_when_the_bench_has_no_python(self) -> None:
+        py = "/opt/vfi/venv/bin/python"
+
+        class _Ctx:
+            local = False
+            bench_py = py
+            host_label = "bench.test"
+            pico_port = "/dev/ttyACM0"
+            err = "bash: line 1: %s: No such file or directory" % py
+
+            def run_python(self, *_a, **_k):
+                return subprocess.CompletedProcess([], 127, "", self.err + "\n")
+
+        with self.assertRaises(RuntimeError) as cm:
+            cpico.probe_target(_Ctx())
+        self.assertIn("run `./cimp pico setup-host` first", str(cm.exception))
+        _Ctx.err = "ssh: connect to host bench.test port 22: Connection refused"
+        with self.assertRaises(RuntimeError) as cm:
+            cpico.probe_target(_Ctx())
+        self.assertNotIn("setup-host", str(cm.exception))
+
     def test_remote_backup_and_flash_no_unpinned_helpers_and_stdlib_bar0_die_id_fallback(self) -> None:
         """Verify remote backup and flash never stage unpinned copies of frozen core files into /opt/a100-kit,
         and read_live_die_id_sha256 works standalone on fresh benches via stdlib BAR0."""

@@ -1884,6 +1884,7 @@ Row 252 itself may be fully written, not written, or **half written**.
 1. **Stop. Do not run the burn again, do not retry the row, and do not power anything off yet.**
 2. Write down the journal path from the last line, and copy that journal from the bench to your own machine.
    Keep it. If row 252 half-took, that journal is what the owner needs to decide what happens next.
+   [RECOVERY.md](RECOVERY.md#is-a-row-half-written) shows how to read it, and where it is when the last line is missing.
 3. **Call the owner.** The burner's own message says "Cold-boot it, take a cold snapshot and run verify", and CiMP
    will refuse every other burn until the cold verify is done. That is the normal path. But a cold boot also makes any
    half-written row permanent (Step 10), so the owner decides whether to cold cycle now or to try to complete the
@@ -2086,7 +2087,8 @@ This section is for the rare, bad day: a burn stopped with a fault, you did the 
 verify, and the verify **failed**. CiMP will not let you hunt, plan or burn this card again until a person decides
 what happened. This section walks you through that decision, one screen at a time:
 
-1. See the burn fault and do the cold cycle (you already know this from the normal flow).
+1. See the burn fault. Keep the power on, copy the journal and let the owner decide (Section 4, Step 7); then do the
+   cold cycle.
 2. Run the cold verify `[V]` and see it fail.
 3. Abandon the owed verify by typing `ABANDON <card>` (owner only).
 4. Acknowledge the suspect card by typing `SUSPECT` (owner only).
@@ -2153,8 +2155,9 @@ What you should see:
 
 What it means: the test row (251) burned and read back fine, but the next row (252) did not finish cleanly. The
 banner says `BURN FAULT (rc=3)`. A fault means **nobody knows for sure what is on the silicon** for that row. The
-bench controller may still be armed, so do not touch the card. The only safe next steps are a cold cycle and a cold
-verify.
+bench controller may still be armed, so do not touch the card. **Keep the power on for now:** if the row is half
+written, a cold boot makes that permanent. First copy the journal and call the owner (Section 4, Step 7, "What to do
+after any exit 3"). Go on with Step 2 only when the owner says to cold cycle.
 
 If you see something else: if the banner says `rc=2` (you stopped it) or `rc=6` (partial), follow the normal Stage 7
 flow instead; most of the time the cold verify will clear on its own and you never need this section.
@@ -2518,7 +2521,7 @@ Stop, leave the card and bench as they are, and contact the bench owner if any o
 
 | Situation | Keys | Typed word | Who |
 |---|---|---|---|
-| After a burn fault | Stage 7 `[C]` | `CYCLE` | Operator |
+| After a burn fault, once the owner says to go on | Stage 7 `[C]` | `CYCLE` | Operator |
 | Verify the burn | Stage 7 `[V]` | none | Operator |
 | Verify cannot clear | Stage 7 `[A]` | `ABANDON <card>` | Owner |
 | Card marked SUSPECT | Stage 7 `[S]` | `SUSPECT` | Owner |

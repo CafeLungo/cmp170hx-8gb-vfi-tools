@@ -1113,6 +1113,8 @@ def _run_setup_impl(
                 print(f"  Bench dir / Python:   {bench_dir_val} ({bdir_tag})  |  {bench_py_val} ({bpy_tag})")
                 if not bpy_ok and interactive:
                     print(f"  WARNING: bench Python {bench_py_val} was not found or is not executable on {host}.")
+                    if any(g.lower().endswith("=0x20c2") for g in gpus):
+                        print("  Normal on a new 8 GB bench: keep the path. After this setup, `./cimp pico setup-host` makes it.")
                     if _prompt_yes_no("Change bench_dir / bench_py now?", default=True, input_fn=input_fn):
                         bench_dir_val = _prompt("Bench directory (bench_dir)", bench_dir_val, input_fn=input_fn)
                         bench_py_val = _prompt("Bench Python path (bench_py)", bench_py_val, input_fn=input_fn)

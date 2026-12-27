@@ -15,6 +15,7 @@
 #      hunter sets it), and for the runner: TRACE, PARK_EACH, REPEAT, SHOTCAP, LOSTRUN, RESTORE_WAIT, CELLLOST,
 #      CLASSIFY_WRITE, SENTINEL, BAD0_FOLLOWUP, GFW_WAIT, LOST_NOPARK, PARTIAL_CONTINUE, SHOOT_THROUGH_STALLS, STALLRUN,
 #      SENT0_CONTINUE, POISON_RESET, STALL_RESET_MAX
+#      CIMP_DISCARD_HOLD=1 (with NOCYCLE=auto: power-cycle away an unburned hold; an armed card is still refused)
 #      (SENTINEL_EXPECT comes from the card function)
 # Exit codes: 1 bench never came up, 2 usage or config (or a run log it cannot write), 3 host guard or preflight
 # failed, 4 plan checksum failed or mismatched (or the CORE_PIN_TAG import failed), 5 identity or die ID mismatch, 6 not a fresh boot (up longer than
@@ -362,6 +363,13 @@ HPY
     echo "boot reuse: bench GPU $_probe_bdf is already healthy (boot_id $_probe_bid); skipping power cycle"
   elif [ "$_hchk_lines" -eq 1 ] && [[ "$_hchk" =~ ^CYCLE:[A-Za-z0-9_.:=!-]+$ ]]; then
     echo "boot reuse: bench GPU not clean (${_hchk#CYCLE:}); running power cycle"
+    # shellcheck disable=SC2046
+    bid0=$(timeout "${CIMP_HOLD_PROBE_TIMEOUT:-15}" ssh -o ConnectTimeout=3 $(ssh_batch) "$H" cat /proc/sys/kernel/random/boot_id 2>/dev/null)
+    _check_10g_holds_before_cycle
+    power_cycle preflight || exit $?
+  elif [ "${CIMP_DISCARD_HOLD:-0}" = 1 ] && [ "$_hchk" = "HOLD:DSOV=0" ]; then
+    # The person typed DISCARD HOLD. The probe reads EN_SW before DSOV, so this exact answer also means "not armed".
+    echo "boot reuse: bench GPU not clean (unburned-hold-discarded); running power cycle"
     # shellcheck disable=SC2046
     bid0=$(timeout "${CIMP_HOLD_PROBE_TIMEOUT:-15}" ssh -o ConnectTimeout=3 $(ssh_batch) "$H" cat /proc/sys/kernel/random/boot_id 2>/dev/null)
     _check_10g_holds_before_cycle

@@ -14852,6 +14852,8 @@ class WalkthroughSafety(_HermeticTestCase):
             ok, msg = cp.check_verify_not_owed(cimp_mod, "default", "x")
             self.assertFalse(ok)
             self.assertIn("cold verify owed", msg)
+            bs = cp.load_burnstate(cimp_mod, "default", "x")
+            self.assertIn("BURN NOT FINISHED", cp.burn_fault_uncycled(cimp_mod, "default", bs))
             live = subprocess.Popen(["sleep", "30"])
             try:
                 vr = dict(cp.get_verify_required(cimp_mod, "default", "x"))
@@ -14861,6 +14863,7 @@ class WalkthroughSafety(_HermeticTestCase):
                     ok_free, msg_free = cp.check_verify_not_owed(cimp_mod, "default", "x")
                     with mock.patch.object(cimp_mod, "controller_lock_busy", return_value=True):
                         ok_l, msg_l = cp.check_verify_not_owed(cimp_mod, "default", "x")
+                        note_l = cp.burn_fault_uncycled(cimp_mod, "default", bs)
             finally:
                 live.kill()
                 live.wait()
@@ -14868,9 +14871,18 @@ class WalkthroughSafety(_HermeticTestCase):
             self.assertIn("cold verify owed", msg_free)
             self.assertFalse(ok_l)
             self.assertIn("another burn is live in another session (pid %d" % live.pid, msg_l)
+            self.assertIn("still open in another window (pid %d)" % live.pid, note_l)
+            import argparse
+            import io
+            from contextlib import redirect_stdout
+            buf = io.StringIO()
+            with redirect_stdout(buf), mock.patch.object(cimp_mod, "ensure_session_ssh_password"), \
+                    mock.patch.object(sys.stdin, "isatty", return_value=False):
+                self.assertEqual(cimp_mod.cmd_cycle(argparse.Namespace(profile="default", yes=False, offwait=None)), 1)
+            self.assertIn("WARNING: KEEP THE POWER ON: BURN NOT FINISHED", buf.getvalue())
             self.assertIn("do not cycle, verify or ABANDON", msg_l)
             self.assertNotIn("clear-verify", msg_l)
-            for rc_v, want in ((3, True), (2, True), (0, False), ("pending", False)):
+            for rc_v, want in ((3, True), (2, True), (255, True), (-9, True), (137, True), ("pending", True), (0, False), (6, False)):
                 self.assertEqual(bool(cp.half_take_note(rc_v)), want, rc_v)
             note = cp.half_take_note(3)
             self.assertIn("do NOT cold-boot", note)

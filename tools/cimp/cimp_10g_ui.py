@@ -2154,7 +2154,7 @@ def _init_colors() -> dict[str, int]:
         out["red"] = curses.color_pair(4) | curses.A_BOLD
         out["dim"] = curses.color_pair(5) | curses.A_DIM
         out["title"] = curses.color_pair(5) | curses.A_BOLD
-        out["bar"] = curses.color_pair(6) | curses.A_BOLD
+        out["bar"] = curses.color_pair(6)  # black text: no A_BOLD, many terminals draw it as grey
         out["stage_act"] = curses.color_pair(7) | curses.A_BOLD
     return out
 
@@ -2461,6 +2461,12 @@ def _next_guidance(st: TenGBUIState) -> tuple[str, str]:
             return "RIR COLD CYCLE OWED: perform S5/AC cold cycle ([C]) then Stage 1 [I] Intake (or Stage 2 [I]) so DSOV=0 latches.", "yellow"
         return "COLD VERIFY OWED: perform S5/AC cold cycle ([C]) then Stage 4 [V] VerifyCold before flashing.", "yellow"
     stale_after_flash = _is_intake_stale_after_vbios_flash(ws)
+    ap = st.active_plan or {}
+    more = ap.get("ecid") == row.get("ecid") and ap.get("pass_num") == 1 and ap.get("ff_count")  # a repair or an extra is loaded
+    if (st.stage <= 4 and row.get("stage") in ("BURNED_NEEDS_QUALIFY", "QUALIFIED_READY")
+            and not stale_after_flash and not st._is_cached_row(row) and not row.get("offline") and not more
+            and row.get("device_id") == ws.get("sku_id")):
+        return "Card is finished: both passes are burned. Press [6] for the checks (ECC switch: [5]; bad TPC or extras: [3]).", "green"
     if st.stage == 1:
         if not row.get("ecid"):
             return "Press [I] Driverless Intake (or [P] LivePeek if nvidia is loaded) to dump 512+8 fuse rows.", "cyan"
@@ -3125,6 +3131,7 @@ def run_10g_tui(
     os.environ.setdefault("ESCDELAY", "25")
     prev_hup = None
     prev_term = None
+    prev_tstp = None
 
     global _ACTIVE_TERMINATED
     _ACTIVE_TERMINATED = False
@@ -3137,6 +3144,7 @@ def run_10g_tui(
         st._terminated_signal = True
 
     try:
+        prev_tstp = signal.signal(signal.SIGTSTP, signal.SIG_IGN)  # Ctrl-Z (undo on Windows) must not suspend curses inside a typed question
         prev_hup = signal.signal(signal.SIGHUP, _on_term)
         prev_term = signal.signal(signal.SIGTERM, _on_term)
         st._sig_installed = True
@@ -3185,6 +3193,11 @@ def run_10g_tui(
                     pass
         st._sig_installed = False
         _ACTIVE_TERMINATED = False
+        if prev_tstp is not None:
+            try:
+                signal.signal(signal.SIGTSTP, prev_tstp)
+            except (ValueError, OSError):
+                pass
         if prev_hup is not None:
             try:
                 signal.signal(signal.SIGHUP, prev_hup)

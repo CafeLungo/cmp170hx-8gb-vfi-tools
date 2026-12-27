@@ -22,9 +22,9 @@ One-page presenter script for demonstrating CMP 170HX voltage-glitch unlocking a
 |---|---|---|
 | **1. Safe Offline Walkthrough** | `./cimp demo --open-browser` (or `cimp.cmd demo`) | Real TUI (`SIMULATED EXAMPLE` banner on every screen) + live Observer web dashboard synced across 5 scenes (`[N]` Next: Intake -> Hunt -> Goldilocks Hold -> Guarded 15-Row Green Core Burn -> Cold Verify & 80 GiB HBM `VERIFIED_CLEAN_80GB`). |
 | **2. Guided Bench Setup** | `./cimp setup` | Live LAN scan, explicit SSH host-key SHA256 confirmation, WoL/IPMI/manual selection, DHCP reservation tip, read-only MAC/Pico/BMC auto-fill, `0600` password files, and automatic `config --test`. |
-| **3. Live Card Inspection** | `./cimp --profile <profile> start` | Stage 1 `[R]` Cold Snapshot: real 512-row fuse X-Ray showing stock CMP 170HX (`70 SM`, `8 GB` / `64 GB` masked, PCIe Gen1) and its unlocked silicon ceiling (`126-128 SM`, `80 GB`, Gen4). |
+| **3. Live Card Inspection** | `./cimp --profile <profile> start` | Stage 1 `[R]` Cold Snapshot: real 512-row fuse X-Ray showing the stock CMP 170HX (`70 SM` active, `8 GB`, PCIe Gen1) and what this card can reach (`80 GB`, Gen4, and its own SM ceiling, usually 106 to 128). The console shows this same card as `SM 74` and `64 GB`: that is what a software unlock alone can reach. |
 | **4. Plan & Safety Gates** | Stage 2 -> Stage 3 `[L]` Lock | Interactive Green / Yellow / Red feature selection, `ffcheck` replay validation, row-budget calculation, and immutable SHA-256 plan locking. |
-| **5. Live Glitch Hunt** | Stage 4 `[G]` (typed `HUNT`) + `./cimp observe --open` | Adaptive trough hunter sweeping slow-edge voltages (`388 -> 381 -> 375 mV`) while Observer plots live shots, temperatures, and DSOV-0 hold progress. |
+| **5. Live Glitch Hunt** | Stage 4 `[G]` (typed `HUNT`) + `./cimp observe --open` (close the demo first: both use port 8766) | Adaptive trough hunter sweeping slow-edge voltages (`388 -> 381 -> 375 mV`) while Observer plots live shots, temperatures, and DSOV-0 hold progress. |
 | **6. Guarded Burn & Verify (Optional, Permanent)** | Stage 5 `[R]` -> Stage 6 `[B]` / `[A]` -> Stage 7 `[C]` `[V]` | Optional and permanent. Only run a live burn if a finished 80 GB card is already known to boot in that motherboard, because the larger BAR can stop some boards from booting. Otherwise stop at the hold and show the simulated burn in `./cimp demo --open-browser`. On a verified board: explicit human confirmation words (`BURN <n>`, `GO <row>` or `BURN ALL`), mandatory cold power-cycle verification (`boot_id` change), and Stage 7 Media/ECC + HBM verification. |
 
 ---
@@ -54,9 +54,14 @@ One-page presenter script for demonstrating CMP 170HX voltage-glitch unlocking a
 - **Device number shifted (`/dev/ttyACM0` -> `/dev/ttyACM1`):** Point `pico_port` at the stable `/dev/serial/by-id/...` symlink (auto-detected by `./cimp setup`) so USB re-enumeration never breaks the profile.
 - **Probe safety reminder:** Power the card OFF or lift voltage-glitch needles before unplugging or reflashing the Pico.
 
+### After a Hold: Before the Next Card or Before Switching Off
+- **This is only for a hold that was never burned.** If a burn was started on this card, follow the screen instead: `KEEP THE POWER ON` means no power cycle yet.
+- **CiMP remembers a hold until it has power-cycled the bench itself.** Until then it refuses to read another card or to open 10 GB mode, even if the bench was switched off in between.
+- **Fix:** With the bench on, press `[7]`, then `[C]`, type `DISCARD HOLD` and wait for `COLD CYCLE VERIFIED` (about two minutes).
+
 ### No Goldilocks Hold During Live Hunt
 - **Check the 3 fast causes:**
-  1. **Trace probe attached:** Remove any oscilloscope probe lead from the rail during live hunting (it shifts crash thresholds by 30-70 mV).
-  2. **Card too cold or too hot:** Confirm the temperature band matches the card (`39.5-41.8 C` default) and the bench fan is keeping temps steady.
+  1. **Probe setup changed since the rehearsal:** Keep the NVVDD lead and the `[T]` probe mode exactly as they were when it last worked. Adding or removing the lead can shift the crash point by 30 to 70 mV. Stop the hunt and power the bench off before touching any lead.
+  2. **Card too cold or too hot:** The first shot waits until the card is inside the start band of the profile (default 39.5 to 40.6 C), for up to 15 minutes. Slow the fan if the card is too cold; add air if it is too hot.
   3. **Stall hold (`STALL DSOV0 HELD`):** A DSOV-0 frame held while GFW is stalled is NOT a ready-to-burn normal Goldilocks hold; cold-cycle and continue hunting rather than attempting to burn on a stalled GFW.
-- **Switch smoothly to offline replay if room time is tight:** Press `Ctrl-C` / `touch <run_dir>/STOP` to finish the current boot safely, then run `./cimp demo --open-browser` (`[N]` to jump straight to Hold, Burn, and A100 Verify) so the audience still sees the entire end-to-end flow cleanly.
+- **Switch smoothly to offline replay if room time is tight:** Press `[P]` in Stage 4 (or `touch <run_dir>/STOP`) so the hunt stops after the current boot, then run `./cimp demo --open-browser` (`[N]` to jump straight to Hold, Burn, and A100 Verify) so the audience still sees the entire end-to-end flow cleanly.

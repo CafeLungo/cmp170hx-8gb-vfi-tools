@@ -160,6 +160,30 @@ class TestCimpDoctor(unittest.TestCase):
         self.assertEqual(by_k["pico"]["status"], cdoc.PROBLEM)
         self.assertIn("pico", res["next_step"].lower())
 
+    def test_new_bench_without_its_python_is_not_ready(self) -> None:
+        """A bench with no Python at bench_py is not "ready to proceed": Doctor names `pico setup-host` first."""
+        for pico in ("present", "missing"):
+            for py, want in (("missing", cdoc.PROBLEM), ("present", cdoc.OK if pico == "present" else cdoc.PROBLEM)):
+                nonce = "ab12"
+                text = (
+                    f"DOC_OK_{nonce}\nDOC_BUSY_{nonce}:0\nDOC_NIC_{nonce}:enp3s0|00:00:5e:00:53:01|g\n"
+                    f"DOC_NVMOD_{nonce}:0\nDOC_GPU_{nonce}:0000:01:00.0|0x20c2|\n"
+                    f"DOC_PICO_{nonce}:{pico}\nDOC_PY_{nonce}:{py}\n"
+                )
+                probe = cdoc._parse_probe_stdout(text, nonce, cimp_mod)
+                with (
+                    mock.patch.object(cimp_mod, "controller_lock_busy", return_value=False),
+                    mock.patch.object(cdoc, "_run_readonly_ssh_probe", return_value=probe),
+                ):
+                    res = cdoc.run_doctor(cimp_mod, "travel", stage=1)
+                shown = "\n".join(cdoc.format_doctor_lines(res, width=200))
+                self.assertEqual(self._by_key(res)["pico"]["status"], want, (pico, py))
+                self.assertEqual("pico setup-host" in shown, py == "missing", shown)
+        cmd = cdoc._build_readonly_ssh_probe_cmd({"bench_py": "/nowhere/venv/bin/python"}, "n1")
+        self.assertIn("DOC_PY_n1:missing", subprocess.run(["bash", "-c", cmd], capture_output=True, text=True).stdout)
+        cmd = cdoc._build_readonly_ssh_probe_cmd({"bench_py": sys.executable}, "n2")
+        self.assertIn("DOC_PY_n2:present", subprocess.run(["bash", "-c", cmd], capture_output=True, text=True).stdout)
+
     def test_10gb_card_without_pico_reports_not_needed_and_passes(self) -> None:
         probe_10g = {
             "ok": True,
@@ -659,6 +683,22 @@ class TestCimpDoctor(unittest.TestCase):
         for k in ("card", "driver", "pico", "temperature"):
             self.assertEqual(by_u[k]["detail"], "bench unreachable")
 
+    def test_doctor_says_linux_has_no_network(self) -> None:
+        with mock.patch.object(cimp_mod, "_wsl_networking_mode", return_value="none"):
+            hit, advice = cimp_mod.detect_wsl_nat_mode("", is_wsl_override=True, ip_addr_stdout="")
+        self.assertTrue(hit)
+        with (
+            mock.patch.object(cimp_mod, "controller_lock_busy", return_value=False),
+            mock.patch.object(cdoc, "_run_readonly_ssh_probe", return_value={"ok": False, "kind": "unreachable", "err": "timed out"}),
+            mock.patch.object(cimp_mod, "find_bench_by_mac", return_value={"ok": False, "detail": "no live ARP"}),
+            mock.patch.object(cimp_mod, "detect_wsl_nat_mode", return_value=(True, advice)),
+        ):
+            res = cdoc.run_doctor(cimp_mod, "travel", stage=1)
+        det = self._by_key(res)["bench_reachable"]["detail"]
+        self.assertIn("Linux has no network", det)
+        self.assertNotIn("NAT", det)
+        self.assertIn("wsl --shutdown", res["next_step"])
+
     def test_h5_doctor_detects_wsl_nat_mode_and_never_edits_wslconfig(self) -> None:
         wslcfg = Path(self._td.name) / ".wslconfig"
         nat_msg = (
@@ -922,6 +962,26 @@ class TestCimpDoctor(unittest.TestCase):
         for name, argv, env_extra, ready_n, keys, ov_n, action in cases:
             with self.subTest(case=name):
                 _run_pty_case(argv, env_extra, ready_n, keys, ov_n, action)
+
+    def test_suspect_card_is_never_reported_as_clean(self) -> None:
+        import cimp_plan as cp
+        row = {"suspect": {"card": "a1", "burn_rc": 3, "burn_boot_id": "b-1", "reason": "post_fault_verify"}}
+        self.assertTrue(cp._extract_susp_list(row))
+        fault = {"armed_boot_id": "b-1", "reason": "burn", "verify_required": {"card": "a1", "rc": 3, "burn_boot_id": "b-1"}}
+        clean = dict(fault, verify_required=dict(fault["verify_required"], rc=0))
+        for bs, status, detail, cycles in (
+            (row, cdoc.PROBLEM, "SUSPECT", False), ({}, cdoc.OK, "clean", False),
+            # a row may be half written: the Doctor must not send the person to a cold cycle
+            (fault, cdoc.PROBLEM, "KEEP THE POWER ON", False), (clean, cdoc.PROBLEM, "cold power cycle required", True),
+            # suspect and still armed, or a check still owed: that comes first, because [S] refuses until it is done
+            (dict(clean, **row), cdoc.PROBLEM, "cold power cycle required", True),
+            (dict(clean, armed_boot_id="", **row), cdoc.PROBLEM, "cold verification(s) owed", False),
+        ):
+            with mock.patch.object(cp, "load_burnstate", return_value=dict(bs)):
+                res = cdoc._check_burnstate_readonly(cimp_mod, cp, "travel", {"card": "a1"})
+            self.assertEqual(res["status"], status, res)
+            self.assertIn(detail, res["detail"])
+            self.assertEqual(res["command"].endswith(" cycle"), cycles, res)
 
 
 if __name__ == "__main__":

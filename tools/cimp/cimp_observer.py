@@ -1,5 +1,6 @@
 """Observe CiMP bench telemetry (hunt shots, burnstate, plans, HBM/media receipts, boot logs) read-only."""
 import argparse
+import errno
 import collections
 import datetime as dt
 import functools
@@ -1119,7 +1120,7 @@ def _scan_hunt(root: Path, run_prefix: str, profile_dir: Path | None) -> tuple[d
                 elif m := _RUN_STOP_RE.match(ln):
                     run_stopped_reason = redact_text(m.group(1))
                     run_end_hms = m.group(2)
-                    if "HOLD" in run_stopped_reason.upper() or "HELD" in run_stopped_reason.upper():
+                    if re.search(r"HOLD|HELD", run_stopped_reason.upper().replace("NO HOLD", "")):
                         meta_out["run_status"] = "HOLD"
                     elif meta_out["run_status"] != "HOLD":
                         meta_out["run_status"] = "STOPPED"
@@ -1356,6 +1357,12 @@ def _scan_hunt(root: Path, run_prefix: str, profile_dir: Path | None) -> tuple[d
             latest_temp_c = s["temp_c"]
     if latest_temp_raw is None and win_obj and win_obj.get("temp_raw") is not None:
         latest_temp_raw = win_obj["temp_raw"]
+    # The raw sensor number is tenths of a degree (386 = 38.6 C), as in the Doctor and the console.
+    if latest_temp_c is None and latest_temp_raw is not None and 0 < latest_temp_raw < 2000:
+        latest_temp_c = latest_temp_raw / 10.0
+    for s in shots:
+        if s["temp_c"] is None and s["temp_raw"] is not None and 0 < s["temp_raw"] < 2000:
+            s["temp_c"] = s["temp_raw"] / 10.0
     sps_vals = [s["shots_per_sec"] for s in shots if s.get("shots_per_sec") is not None]
     avg_sps = round(sum(sps_vals) / len(sps_vals), 2) if sps_vals else None
 
@@ -1844,6 +1851,8 @@ def _extract_snapshot_summary(path: Path, data: dict) -> dict:
         "fbp_total": 12,
         "fbp_disable": regs.get("FBP_DISABLE"),
         "vram_gib_est": (fbp_active * 8) if (fbp_active is not None and fbp_active >= 8) else None,
+        "sm_now": _safe_int(data.get("sm_status_now")),
+        "sm_ceiling": _safe_int(data.get("sm_ceiling_nondefective")),
         "dsov": _safe_int(regs.get("DSOV")),
         "en_sw": _safe_int(regs.get("EN_SW_OVERRIDE")),
         "gfw": regs.get("GFW_BOOT_118234"),
@@ -3441,8 +3450,9 @@ def scan(root, run_prefix="", profile_dir=None, profile_name=""):
     driver = hunt_meta["driver"] or snap_obj.get("driver") or ""
     if str(driver).strip().lower() in ("none", "null"):
         driver = "unbound"
-    sm_active = hunt_meta["sm_active"] if hunt_meta["sm_active"] is not None else plan_geom.get("sm_count")
-    sm_ceiling = hunt_meta["sm_ceiling"] if hunt_meta["sm_ceiling"] is not None else plan_geom.get("sm_count")
+    # What the card has NOW comes from the hunt log or the snapshot; the plan only says what it will have after the burn.
+    sm_active = hunt_meta["sm_active"] if hunt_meta["sm_active"] is not None else snap_obj.get("sm_now")
+    sm_ceiling = next((v for v in (hunt_meta["sm_ceiling"], snap_obj.get("sm_ceiling"), plan_geom.get("sm_count")) if v is not None), None)
     snap_newer_than_hunt = (snap_obj.get("sort_ms") or 0) > (hunt_meta.get("latest_run_ms") or 0)
     if snap_newer_than_hunt and plan_geom.get("sm_count") and (
         (media.get("present") and media.get("pass")) or burnstate.get("last_media_ack_at") or burnstate.get("last_verified_at")
@@ -3883,7 +3893,14 @@ def main(argv=None, *, default_profile: str | None = None):
     key = hashlib.sha256(os.fsencode(root) + b"\0" + a.run_prefix.encode()).hexdigest()[:16]
     reports = a.reports or Path(os.getenv("XDG_STATE_HOME") or Path.home() / ".local/state") / "cimp/observer" / key
     bind_host = (a.host or "127.0.0.1").strip()
-    with ThreadingHTTPServer((bind_host, a.port), Handler) as server:
+    try:
+        server_cm = ThreadingHTTPServer((bind_host, a.port), Handler)
+    except OSError as exc:
+        if exc.errno != errno.EADDRINUSE:
+            raise
+        p.exit(1, "cimp observe: port %d is already in use, most likely by an open CiMP demo or another observer. "
+                  "Close that one, or add --port %d.\n" % (a.port, a.port + 1 if a.port < 65535 else 8767))
+    with server_cm as server:
         server.bind_host = bind_host
         server.observer = Observer(
             root, reports, a.model_url, a.model, a.run_prefix,

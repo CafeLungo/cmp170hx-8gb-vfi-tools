@@ -1408,17 +1408,26 @@ def classify_boot(out, rc):
             if m_det:
                 return "unknown", None, "%s (%s)" % (m_pf.group(1).strip(), m_det.group(1).strip())
             return "unknown", None, m_pf.group(1).strip()
-        for pat in (
-            r"^(HOST GUARD: .*)$",
-            r"^(IDENTITY MISMATCH.*)$",
-            r"^(DIE ID MISMATCH.*)$",
-            r"^(PLAN SHA MISMATCH.*)$",
-            r"^(TEMP GATE FAILED.*)$",
-        ):
-            m_err = re.search(pat, out, re.M)
-            if m_err:
-                return "unknown", None, m_err.group(1).strip()
-    return "unknown", None, "bootrun exit %s" % rc
+    for pat in (
+        r"^(HOST GUARD: .*)$",
+        r"^(IDENTITY MISMATCH.*)$",
+        r"^(DIE ID MISMATCH.*)$",
+        r"^(PLAN SHA MISMATCH.*)$",
+        r"^(TEMP GATE FAILED.*)$",
+        r"^(bench never came up.*)$",
+    ):
+        m_err = re.search(pat, out, re.M)
+        if m_err:
+            return "unknown", None, m_err.group(1).strip()
+    m_uc = re.search(r"^unknown card '([^']*)'", out, re.M)
+    if rc == 2 and m_uc:
+        return "unknown", None, "card %s has no locked plan yet (lock it in Stage 3 [S])" % m_uc.group(1)
+    if rc == 255:
+        return "unknown", None, "connection to the bench was lost (ssh exit 255)"
+    # bootrun ends with "RESULT: <reason>", or stops earlier with a line that ends in ": stop"
+    m_why = (re.search(r"^RESULT: (?!see log)(.+?)(?: \(runner rc -?\d+\))?$", out, re.M)
+             or re.search(r"^(.+): stop$", out, re.M))
+    return "unknown", None, "%s (bootrun exit %s)" % (m_why.group(1).strip(), rc) if m_why else "bootrun exit %s" % rc
 
 
 # bootrun forwards these to the runner (RUNNER picks the file it copies and runs as root on the bench); they relax a
@@ -1823,6 +1832,7 @@ def _run_adaptive(a, plan, bootrun, logdir, stop_file, env):
         # Reuse a clean GPU only on boot 1 unless forced to cycle; boot 2+ (including after budget exhaustion)
         # MUST always power-cycle with NOCYCLE=0.
         env["NOCYCLE"] = "auto" if (boots == 1 and not explicit_force_cycle) else "0"
+        env["CIMP_DISCARD_HOLD"] = "1" if (boots == 1 and getattr(a, "discard_hold", False)) else "0"
         if boots > 1:
             env["CIMP_CYCLE_CAUSE"] = "followup_policy"
         print("######## adaptive boot %d/%d (%s) %s" % (
@@ -1946,6 +1956,7 @@ def cmd_run(a):
         env["EARLY_CLASSIFY"] = "0"
     env["NO_ON_HOLD"] = "1"
     env.pop("NOCYCLE", None)
+    env.pop("CIMP_DISCARD_HOLD", None)
     env["CIMP_CYCLE_CAUSE"] = "launcher_default"
     if getattr(a, "force_cycle", False):
         env["CIMP_CYCLE_CAUSE"] = "force_option"
@@ -2220,6 +2231,8 @@ def main(argv=None):
     sp.add_argument("--on-poison", choices=("stop", "continue"), default="stop",
                     help="stop (default) or go on in a fresh boot as the plan says (each poison costs a power cycle)")
     sp.add_argument("--force-cycle", action="store_true", help="force IPMI/WoL power cycle on boot 1 (disable NOCYCLE=auto reuse)")
+    sp.add_argument("--discard-hold", action="store_true",
+                    help="boot 1 may power-cycle away an unburned hold (DSOV 0, controller not armed); an armed card is still refused")
     sp.add_argument("--stall-reset-max", type=int, default=None, help="compatibility knob (in-boot stall PEX_RST is disabled)")
     sp.add_argument("--owner-ok-shoot-through", action="store_true", help="required to run a plan with SHOOT_THROUGH_STALLS=1")
     sp.add_argument("--fast-shot", action="store_true",

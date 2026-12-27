@@ -124,8 +124,8 @@ Contents: [Setup and preflight](#setup-and-preflight) | [Bench identity](#bench-
 | `aborted: nothing was programmed and the controller was not armed.` (exit 2) | You did not type the exact `BURN <n>` | Still do a cold cycle and cold verify (CiMP treats every exit 2 the same) | S4 Step 6 |
 | `BURN STOPPED CLEANLY (rc=2)` with `CONSERVATIVE ARMED HOLD`, `cold verify owed`, `NO HARDWARE FAULT`, `remaining rows were NOT touched` | You typed `STOP` or pressed Ctrl-C between rows | Not an error. Stage 7 `[C]`, then `[V]`. Do not reboot by hand, do not hunt | S3 Step 4, S3 Step 11 |
 | `BURN COMPLETE (rc=0)`, "The controller is still armed" | Every row programmed and read back on this boot | Not proven yet. Stage 7 `[C]`, then `[V]` | S2 Step 6.4, S4 Step 9 |
-| `BURN FAULT (rc=3)`, or `STOP: ... row N: FUSECTRL did not return to idle after PROGRAM`, `Treat the card as suspect: no retries.` | The controller faulted during a row. That row may be written, unwritten or half written | **Stop.** Do not retry, do not power anything off yet. Copy the journal named on the last line off the bench. Call the owner, who decides whether to cold cycle | S4 Step 7 |
-| A refusal ending `BUT if the faulting row may have half-taken (a PROGRAM fault or a stop mid-row), do NOT cold-boot and do NOT cycle or verify yet ...` | Shown on every verify-owed refusal after `rc=3` or `rc=2` | If the burn ended during a row (fault, dropped connection) or you are unsure: touch nothing, keep the window, copy the journal, call the owner. A `STOP` typed at a `GO` prompt was between rows | S3 Step 4, S4 Step 7 |
+| `KEEP THE POWER ON: ...` on any screen, `BURN FAULT (rc=3)`, `SSH CONNECTION LOST DURING THE BURN (rc=255)`, `BURN KILLED BY A SIGNAL`, `BURN NOT FINISHED`, or `STOP: ... row N: FUSECTRL did not return to idle after PROGRAM`, `Treat the card as suspect: no retries.` | The controller faulted, or the burn was cut off, and that may have been during a row. That row may be written, unwritten or half written | **Stop.** Do not retry, do not power anything off yet. Copy the burn journal off the bench and check it: "Is a row half written?" below this table. If it may be, call the owner, who decides whether to cold cycle | S4 Step 7 |
+| A refusal ending `BUT if the faulting row may have half-taken (a PROGRAM fault or a stop mid-row), do NOT cold-boot and do NOT cycle or verify yet ...` | Shown on every verify-owed refusal after `rc=3`, `rc=2`, or a burn that was cut off (lost connection, signal, CiMP closed) | If the burn ended during a row (fault, dropped connection) or you are unsure: touch nothing, keep the window, copy the journal, call the owner. A `STOP` typed at a `GO` prompt was between rows | S3 Step 4, S4 Step 7 |
 | `REFUSED: host check: ...` (exit 1) | A bench host check failed. Nothing was written, but the boot is marked used (`NOTE: reason=burn-refused`); the same is true for exits 4 and 5 | Fix the reason, cold cycle, get a new hold, try again | S4 Step 2 |
 | `REFUSED: ... was armed/burned on boot ... cold-cycle ... first` | This boot was already used by a burn attempt or an arm-check | Cold cycle, new hold | S4 Step 2, S8 Step 8 |
 | `NOT IN THE WINDOW: DSOV=0x1 (want 0)`, `nothing was written` (exit 4) | The hold was lost | Cold cycle, hunt again, check `./cimp burn status`, then burn | S4 Step 5 |
@@ -135,6 +135,25 @@ Contents: [Setup and preflight](#setup-and-preflight) | [Bench identity](#bench-
 | Stage 6 or Stage 5 `CONSUMED / PARTIAL ROW PENDING: owner decision; do NOT cold-boot`, `Stop here for an owner decision` | A half-written row is pending | Touch nothing. Owner decision only | S4 Step 10 |
 | `REFUSED: cimp burn run requires an interactive terminal (TTY)` | Input was piped or scripted | Run it yourself at a real terminal | S8 Step 10 |
 | `ENABLE` line not accepted | The extended-group line did not match exactly | The burn aborts with nothing written. Rebuild the line from your own sweep record | S7 Step 11 |
+
+### Is a row half written?
+
+The burn journal answers this. Keep the power on while you look.
+
+1. **Find it.** The burn's last line names it (`journal: ...`). After a lost connection or a killed burn that line is
+   missing: take the newest `*-burn-*.jsonl` file in `/opt/vfi/vfi-burns/` on the bench (the `vfi-burns` folder in your
+   `bench_dir`). Copy it to your own machine.
+2. **Is it complete?** The last line must be the `"event": "end"` line. If there is none, the burner may still be
+   running: wait a minute and copy the file again. If it never comes, treat a row as half written.
+3. **Look at the rows.** Each row has a `program` line before it is written and a `programmed` line after it read back
+   right (`program-column` and `programmed-column` for column writes).
+   - Every `program` line is followed by its `programmed` line, or there is no `program` line at all: no row is half
+     written. Go on with Stage 7 `[C]`, then `[V]`.
+   - A `program` line without its `programmed` line: that row may be half written. Keep the power on. The owner decides
+     (S4 Step 10).
+
+Do not go by the journal after a `--complete-partial` run, while a screen says `PARTIAL ROW PENDING`, or when the burn
+said `the journal could not record`: keep the power on and let the owner decide.
 
 ## Cold cycle
 
@@ -222,7 +241,7 @@ profile that points at this bench.
 | `CORE_PIN_TAG import from .../cimp_burn.py failed, so the per-pin staging dir is unknown ...` (bootrun exit 4) | The runner could not work out where its reviewed tools are staged | Fix python3 or the checkout (or set `BENCH_STAGE_DIR`); never let it fall back to the shared folder | S9 A7 |
 | `DRY RUN: nothing was run.` | `hunt run` without `--execute` | Add `--execute` when you mean it | S8 Step 6 |
 | Hunter exit 4, `>>> GOLDILOCKS HELD` | Stopped on a hold (good) | Leave the bench alone; the next steps are human (Stage 5) | S8 Step 7, S9 A8 |
-| `PLAN SHA FAILED (bench hash): stop`, `RUN: stopped: unknown outcome: bootrun exit 4`, hunter exit 3 | The bench has no copy of the reviewed plan (not synced) | Sync the approved plan (`--register --sync-bench`), then run again. If it *was* synced, the plan changed after review: full stop | S9 A7 |
+| `PLAN SHA FAILED (bench hash): stop`, `RUN: stopped: unknown outcome: PLAN SHA FAILED (bench hash) (bootrun exit 4)`, hunter exit 3 | The bench has no copy of the reviewed plan (not synced) | Sync the approved plan (`--register --sync-bench`), then run again. If it *was* synced, the plan changed after review: full stop | S9 A7 |
 | Hunter exit 2 | The hunter refused the plan (for example shoot-through without permission) | Fix the plan or ask the owner; never add `--shoot-through` unasked | S9 A6 |
 | `watch --once` shows `HOLD` or `SHOOTING` when an agent takes over | A hunt is running or a hold is held | The agent stops and tells you | S9 A2 |
 | A different hash in `burn check` | The plan changed since it was registered | Do not go on; plan again | S8 Step 4 |

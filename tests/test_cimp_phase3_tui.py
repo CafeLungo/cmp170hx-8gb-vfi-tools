@@ -1004,6 +1004,32 @@ class TestRound3RegressionAndRestoredGuards(unittest.TestCase):
                 self.assertFalse(st2.switch_to_10g)
                 self.assertIn("bench-burnstate.json", st2.status_msg)
 
+                # A burned card also has a hold on record: say what the burn needs, never "type DISCARD HOLD"
+                for fault, want in (("", "Stage 7 [C] cold cycle first"), ("KEEP THE POWER ON: x", "KEEP THE POWER ON: x")):
+                    st3 = cimp_ui.UIState(cimp_mod, "b1")
+                    keys3 = iter([ord("0"), ord("q")])
+                    with (
+                        mock.patch.object(cimp_ui, "_init_colors", return_value={k: 0 for k in ("cyan", "green", "yellow", "red", "dim", "title", "bar", "stage_act", "ok", "warn", "err", "hdr", "sel", "muted", "bold")}),
+                        mock.patch.object(cimp_ui.curses, "noecho"),
+                        mock.patch.object(cimp_ui.curses, "cbreak"),
+                        mock.patch.object(cimp_ui.curses, "has_colors", return_value=False),
+                        mock.patch.object(cimp_ui.curses, "curs_set", side_effect=lambda *a: None),
+                        mock.patch.object(cimp_ui, "_ui_tick", side_effect=lambda *a, **k: None),
+                        mock.patch.object(st3, "start_background_update_check", side_effect=lambda *a, **k: None),
+                        mock.patch.object(st3, "needs_telemetry_prompt", return_value=False),
+                        mock.patch.object(st3, "_refresh_bench_conflict", return_value=False),
+                        mock.patch.object(st3, "has_active_hold", return_value=True),
+                        mock.patch.object(st3, "_armed_or_cold_cycle_required", return_value=True),
+                        mock.patch.object(st3, "_burn_fault_uncycled", return_value=fault),
+                        mock.patch.object(cimp_ui, "_draw_header_and_footer", return_value=(3, 28)),
+                        mock.patch.object(cimp_ui, "_draw_stage1"),
+                        mock.patch.object(cimp_ui, "_read_key_no_paste", side_effect=lambda _s: next(keys3, ord("q"))),
+                    ):
+                        cimp_ui._curses_main(scr, st3)
+                    self.assertFalse(st3.switch_to_10g)
+                    self.assertIn(want, st3.status_msg)
+                    self.assertNotIn("DISCARD HOLD", st3.status_msg)
+
     def test_r3_medium4_restored_8gb_refusals_isolated_python_readonly_validation_80x24_and_mixed(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -1655,6 +1681,23 @@ sys.exit(int(rc or 0))
             self.assertTrue(st2._is_cached_row(st2.selected_row()))
             self.assertEqual(st2.action_plan(1), 1)
             self.assertIn("cold power cycle completed", st2.status_msg)
+
+            # "Card is finished" is about the card in the slot: not an absent one, not another card put in its place, and not
+            # one with a repair or an extra loaded. The plan of the last pass stays loaded after a normal finish.
+            row_f = {"bdf": "0000:01:00.0", "ecid": "ECID-A", "device_id": 0x20F1, "dsov": 0, "stage": "QUALIFIED_READY", "ws": {"sku_id": 0x20F1}}
+            for extra, plan, done in (
+                ({}, None, True), ({"stage": "BURNED_NEEDS_QUALIFY"}, None, True), ({"stage": "GATE_OPEN_READY_TO_PLAN"}, None, False),
+                ({"offline": True}, None, False), ({"device_id": 0x2082}, None, False),
+                ({}, {"ecid": "ECID-A", "pass_num": 1, "ff_count": 1}, False), ({}, {"ecid": "ECID-A", "pass_num": 2, "ff_count": 0}, True),
+                ({}, {"ecid": "ECID-B", "pass_num": 1, "ff_count": 1}, True),
+            ):
+                st2.active_plan = plan
+                with (
+                    mock.patch.object(st2, "selected_row", return_value=dict(row_f, **extra)),
+                    mock.patch.object(st2, "bench_hold_blockers", return_value=[]),
+                    mock.patch.object(st2, "_is_cached_row", return_value=False),
+                ):
+                    self.assertEqual("Card is finished" in ui10._next_guidance(st2)[0], done, (extra, plan))
 
 
 
@@ -3535,6 +3578,7 @@ class TestSeq21R101B3L1R102(unittest.TestCase):
                         with self.assertRaises(type(exc)):
                             cimp_ui.main(cimp_mod, "default", ["--mode", "8g"])
                     self.assertEqual(len(endwin_called), 1)
+                    self.assertNotEqual(signal.getsignal(signal.SIGTSTP), signal.SIG_IGN, "Ctrl-Z stays dead after CiMP")
 
                     # 10 GB _curses_10g_main + run_10g_tui restore terminal and re-raise
                     st10 = ui10.TenGBUIState(state_dir=str(root / "ten-gb"), sysfs_root=root / "no-sys", modules_path=root / "no-mod")
@@ -3561,6 +3605,7 @@ class TestSeq21R101B3L1R102(unittest.TestCase):
                         with self.assertRaises(type(exc)):
                             ui10.run_10g_tui(state_dir=str(root / "ten-gb"), sysfs_root=root / "no-sys", modules_path=root / "no-mod")
                     self.assertEqual(len(endwin_10), 1)
+                    self.assertNotEqual(signal.getsignal(signal.SIGTSTP), signal.SIG_IGN, "Ctrl-Z stays dead after CiMP")
 
                     # tpc_matrix._edit_curses re-raises non-hangup OSError
                     with self.assertRaises(type(exc)):

@@ -211,6 +211,9 @@ The fastest way to flash a fresh Pico 2 and build `/opt/vfi/venv` on the bench i
 ./cimp pico setup-host                      # creates /opt/vfi/venv with patched ga100vfi + setuptools/wheel
 ```
 
+`setup-host` needs `python3-venv` on an Ubuntu or Debian bench (`apt install python3-venv`). To flash over SSH, without
+`--local`, run `setup-host` first: the flash then uses the bench's Python.
+
 To build firmware and the host package manually from source:
 
 ```sh

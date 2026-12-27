@@ -1622,13 +1622,21 @@ def _build_probe_dict(exec_ctx: TargetExec, raw: dict, *, expected_board: str | 
     }
 
 
+def _no_bench_python_hint(exec_ctx: TargetExec, err: str) -> str:
+    """The next step when a command failed because the bench has no Python at bench_py yet ('' otherwise)."""
+    bench_py = getattr(exec_ctx, "bench_py", "")
+    if exec_ctx.local or not bench_py or bench_py not in err or "No such file or directory" not in err:
+        return ""
+    return "\nThe bench has no Python at %s yet: run `./cimp pico setup-host` first, it makes it." % bench_py
+
+
 def probe_target(exec_ctx: TargetExec, *, port: str | None = None, skip_serial: bool = False, expected_board: str | None = None) -> dict:
     """Run read-only Pico USB, BOOTSEL, live `v` banner (under canonical lock), picotool, and ga100vfi check."""
     use_port = port or exec_ctx.pico_port
     p = exec_ctx.run_python(_REMOTE_PROBE_PY, [use_port, "1" if skip_serial else "0"], timeout=20.0)
     if p.returncode != 0:
         err = (p.stderr or p.stdout).strip()
-        raise RuntimeError("target probe failed on %s: %s" % (exec_ctx.host_label, err))
+        raise RuntimeError("target probe failed on %s: %s%s" % (exec_ctx.host_label, err, _no_bench_python_hint(exec_ctx, err)))
     raw = json.loads(p.stdout)
     return _build_probe_dict(exec_ctx, raw, expected_board=expected_board)
 
@@ -1840,7 +1848,7 @@ def flash_pico(
 
         if p.returncode != 0:
             err = (p.stderr or p.stdout or "remote flash runner failed").strip()
-            raise RuntimeError("Pico flash runner failed on %s: %s" % (exec_ctx.host_label, err))
+            raise RuntimeError("Pico flash runner failed on %s: %s%s" % (exec_ctx.host_label, err, _no_bench_python_hint(exec_ctx, err)))
         try:
             res_raw = json.loads(p.stdout)
         except Exception as e:
@@ -2217,7 +2225,10 @@ def build_firmware(
 
 
 def setup_host_package(exec_ctx: TargetExec, *, upstream_dir: str | None = None, log_fn=print) -> dict:
-    """Install/update the patched `ga100vfi` Python host package (0001..0012) on local host or bench."""
+    """Install/update the patched `ga100vfi` Python host package (0001..0012) on local host or bench.
+
+    A new bench has no Python at bench_py: if that path is inside a venv (the default /opt/vfi/venv), the venv is made
+    first. A Python that is already there is never replaced."""
     _, patch_names = compute_patch_series_sha256(FW_DIR)
     patch_paths = [os.path.join(FW_DIR, n) for n in patch_names]
     with tempfile.TemporaryDirectory(prefix="cimp-ga100vfi-host-") as work:
@@ -2237,8 +2248,15 @@ def setup_host_package(exec_ctx: TargetExec, *, upstream_dir: str | None = None,
         try:
             exec_ctx.stage_file(tar_path, remote_tar, expected_sha256=tar_sha)
             py_bin = shlex.quote(exec_ctx.bench_py if not exec_ctx.local else sys.executable)
-            install_sh = (
-                "set -euo pipefail\n"
+            m_venv = None if exec_ctx.local else re.fullmatch(r"(/.+)/bin/python[0-9.]*", exec_ctx.bench_py)
+            venv_dir = m_venv.group(1) if m_venv and m_venv.group(1) not in ("/usr", "/usr/local") else ""
+            make_venv = "" if not venv_dir else (
+                "if [ ! -x %s ]; then\n"
+                "  { python3 -c 'import ensurepip, venv' && python3 -m venv %s && echo CIMP_VENV_MADE; } "
+                "|| { echo 'CIMP_VENV_FAILED' >&2; exit 43; }\n"
+                "fi\n"
+            ) % (py_bin, shlex.quote(venv_dir))
+            install_sh = "set -euo pipefail\n" + make_venv + (
                 "D=$(mktemp -d /tmp/cimp-ga100vfi-install.XXXXXX)\n"
                 "trap 'rm -rf \"$D\"' EXIT\n"
                 "tar -xzf %s -C \"$D\"\n"
@@ -2255,9 +2273,17 @@ def setup_host_package(exec_ctx: TargetExec, *, upstream_dir: str | None = None,
             p = exec_ctx.run_sh(install_sh, timeout=180.0)
             if p.returncode != 0:
                 detail = (p.stderr or p.stdout).strip()
+                if p.returncode == 43 and "CIMP_VENV_FAILED" in detail:
+                    raise RuntimeError(
+                        "the bench has no Python at %s and could not make one. On the bench, run "
+                        "`apt install python3-venv`, then try this command again. (%s)"
+                        % (exec_ctx.bench_py, detail.replace("CIMP_VENV_FAILED", "").strip().split("\n")[-1])
+                    )
                 if p.returncode == 42 or "CIMP_SETUPTOOLS_INSTALL_FAILED" in detail:
                     raise RuntimeError("pip install setuptools/wheel failed: %s" % detail)
                 raise RuntimeError("pip install ga100vfi failed: %s" % detail)
+            if "CIMP_VENV_MADE" in (p.stdout or ""):
+                log_fn("Made a new Python venv on the bench: %s" % venv_dir)
         finally:
             exec_ctx.run_sh("rm -f %s" % shlex.quote(remote_tar), timeout=10.0)
     post = probe_target(exec_ctx, skip_serial=True)

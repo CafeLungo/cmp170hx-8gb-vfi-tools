@@ -617,10 +617,11 @@ def _last_burn_path(cimp_mod, profile: str) -> str:
 
 
 def _parse_partial_counts(lines: list[str]) -> tuple[int, int] | None:
+    """(on the card, planned) from the burner's PARTIAL line; column writes count too, as they do in BURN <n>."""
     for ln in lines or ():
-        m = re.search(r"\bPARTIAL:\s*(\d+)\s+of\s+(\d+)\b", str(ln))
+        m = re.search(r"\bPARTIAL:\s*(\d+)\s+of\s+(\d+)\b(?: records, (\d+) of (\d+) column writes)?", str(ln))
         if m:
-            return int(m.group(1)), int(m.group(2))
+            return int(m.group(1)) + int(m.group(3) or 0), int(m.group(2)) + int(m.group(4) or 0)
     return None
 
 
@@ -651,8 +652,24 @@ def _explain_hunt_exit(rc: int, detail: str) -> str:
         return "Hold reached -> check compass / Stage 5 Hold Gate."
     if rc == 16 or "temp gate" in low or "tmin" in low or "gate timeout" in low:
         return "Temp gate timeout (rc=16) -> adjust fan or temp band."
+    if "plan sha" in low:
+        return "The plan on the bench is not the one locked here -> [Bksp] to Stage 3 [S] to sync it, then [G] again."
     if rc == 5 or "identity" in low or "mismatch" in low:
-        return "Identity mismatch (card fuses changed) -> run Stage 1 [R] Re-read cold snapshot, then Stage 2/3."
+        return "Identity mismatch (another card, or its fuses changed) -> [Bksp] to Stage 1 [R] Re-read cold snapshot, then Stage 2/3."
+    if "never came up" in low:
+        return "The bench did not come back on -> if its power light is off, press its power button; wait a minute, then [G]."
+    if "no pico serial port" in low:
+        return "The bench does not see the Pico -> reseat its USB cable at the bench, then [G] again."
+    if "no pci device" in low or "stop:no_device" in low or "stop:gpu_count=0" in low or ("host guard" in low and "found 0" in low):
+        return "The bench does not see the card -> bench off, reseat the card and its power plugs, then [G] again."
+    if any(x in low for x in ("nvidia module is loaded", "not the glitch boot", "stop:driver_loaded", "stop:cmdline", "stop:bound=nvidia")):
+        return "The bench is not in glitch mode (NVIDIA driver?) -> [7], then [C] for a clean boot, then [4] and [G] again."
+    if "no locked plan" in low:
+        return "This card has no locked plan yet -> [Bksp] to Stage 3 [S], then [G] again."
+    if "connection to the bench was lost" in low:
+        return "Leave the power on: the link to the bench was lost, the card may be HELD -> check cable/Wi-Fi, then [V] and [R]."
+    if "held or armed card state" in low:
+        return "Leave the power on: the card on the bench is held or armed -> [V], then [R] shows its state."
     if "stop file" in low or "stopped by" in low:
         return "Stopped cleanly via STOP file."
     if "poison" in low or "latch" in low:
@@ -1255,6 +1272,7 @@ class UIState:
 
         # Stage 5: pre-burn gates + verification brief
         self.ctrl_status: dict | None = None
+        self.ctrl_status_t: float = 0.0
         self.tree_clean: bool | None = None
         self.preburn_local_ok: bool = False
         self.repo_head: str = cb._git_head(REPO)
@@ -1279,6 +1297,7 @@ class UIState:
         self.verify_clear_refused_reason: str = ""
         self.last_burn_rc_for_verify: int | None = None
         self.last_burn_is_legacy_unknown: bool = False
+        self.verify_no_burn: bool = False  # last [V]: no burn on record and none of the plan's rows on the card
         self.last_verify_rc: int | None = None
         self.last_verified_burn_boot_id: str = ""
         self._acked_suspect_boot_ids: set[str] = set()
@@ -2068,7 +2087,8 @@ class UIState:
         detail = self._read_last_hunt_detail(self.hunt_log_dir)
         hint = _explain_hunt_exit(rc, detail)
         if detail:
-            self.last_hunt_summary = "rc=%d (%s) | %s" % (rc, detail[:56], hint)
+            detail = re.sub(r"^#+ RUN (?:stopped|done): (?:unknown outcome: )?", "", detail)
+            self.last_hunt_summary = "rc=%d %s (%s)" % (rc, hint, detail[:56])
             self.log("Hunt exited rc=%d: %s" % (rc, detail[:85]))
         else:
             self.last_hunt_summary = "rc=%d | %s" % (rc, hint)
@@ -2297,6 +2317,7 @@ class UIState:
     def _invalidate_preburn(self) -> None:
         """Clear all Stage 5/6 verification state whenever plan, snapshot, hunt, arm-check, burn or cycle changes."""
         self.ctrl_status = None
+        self.ctrl_status_t = 0.0
         self.tree_clean = None
         self.preburn_local_ok = False
         self.tool_shas = {}
@@ -2522,8 +2543,9 @@ class UIState:
         return ("REFUSED: " + cp.format_partial_pending_warning(pp[0])) if pp else ""
 
     def _no_cold_advice(self, msg: str) -> str:
-        """Cold-cycle advice, replaced by the partial-row warning while a half-taken row is pending."""
-        return self._partial_pending_refusal() or msg
+        """Cold-cycle advice, replaced while a row is or may be half written: a cold boot would apply it for good."""
+        fault = self._burn_fault_uncycled()
+        return self._partial_pending_refusal() or ("REFUSED: " + fault if fault else msg)
 
     def _window_consumed_refusal(self, tail: str) -> str:
         by = self.window_consumed_by if self.window_consumed_by in ("arm-check", "burn") else "arm-check or burn"
@@ -2897,6 +2919,24 @@ class UIState:
             return "legacy burn, exit code not recorded"
         return "rc=unknown"
 
+    def _partial_without_fault(self) -> bool:
+        """True when a PARTIAL verdict needs no fault label: the burn exited cleanly, or nothing was ever burned."""
+        return self.verify_no_burn or _is_clean_partial_burn_rc(self._effective_last_burn_rc())
+
+    def _burn_fault_uncycled(self) -> str:
+        """KEEP THE POWER ON, while a burn that may have ended inside a row is not cold-cycled yet; else ""."""
+        if not self._armed_or_cold_cycle_required():
+            return ""
+        if self.verify_persist_failed:  # the record on disk is stale; this session knows how the burn ended
+            return cp.burn_fault_note(self.last_burn_rc_for_verify)
+        bs = _load_burnstate_safe(self.cimp, self.profile, self.card_label, cfg=self.eff)
+        return cp.burn_fault_uncycled(self.cimp, self.profile, bs)
+
+    def _past_burn_note(self, note: str) -> str:
+        """A stored burn note for the screen: after a cold cycle, KEEP THE POWER ON no longer applies."""
+        m = re.match(r"KEEP THE POWER ON: (.+?), a row may be half written\.", note)
+        return "%s; cold-cycled since then." % m.group(1) if m and not self._armed_or_cold_cycle_required() else note
+
     def _effective_last_burn_rc(self) -> int | None:
         """Return the tracked/persisted burn exit code that led to the current Stage 7 verification."""
         if self.last_burn_rc_for_verify is not None:
@@ -3223,7 +3263,7 @@ class UIState:
             return True
         if self._is_burn_suspect_acked():
             return False
-        return not _is_clean_partial_burn_rc(self._effective_last_burn_rc())
+        return not self._partial_without_fault()
 
     def reload_profile(self) -> None:
         # the live NIC gate ran against the old profile: live temp needs a fresh [O] after any reload
@@ -4062,7 +4102,7 @@ class UIState:
             self.log(self._window_consumed_refusal("cold-cycle (Stage 7 [C]) before reading a cold snapshot."))
             return False
         if self.require_cold_cycle:
-            self.log("REFUSED: cold power cycle required (Stage 7 [C]) before reading a cold snapshot.")
+            self.log(self._no_cold_advice("REFUSED: cold power cycle required (Stage 7 [C]) before reading a cold snapshot."))
             return False
         if self._verify_owed():
             self.log(self._verify_owed_replace_refusal())
@@ -4113,7 +4153,10 @@ class UIState:
                 self.last_capture_tainted = True
                 self.log(_summarize_capture_error(_es, 120) or "REFUSED: press [7] then [C] to cold-cycle first (boot tainted).")
             else:
-                self.log("Cold read failed: %s" % (_summarize_capture_error(_es, 100) or type(e).__name__))
+                # the hint comes first: the end of a long line is cut off on a small screen
+                self.log("Cold read failed%s: %s" % (
+                    " (10 GB card? Press [0])" if any(x in _es for x in ("found 0", "is 0x10de:0x2082", "is 0x10de:0x20f1")) else "",
+                    _summarize_capture_error(_es, 100) or type(e).__name__))
             return False
         cap_bid = read_bench_boot_id(self.cimp, self.profile, eff_live, self.cards, self.session_sshpass)
         self._note_boot_id(cap_bid)
@@ -5007,7 +5050,7 @@ class UIState:
             if self.has_active_hold():
                 return "REFUSED: an unburned hold is active; do not probe or reset Pico while held."
             if self._armed_or_cold_cycle_required():
-                return "REFUSED: bench is armed/burned; run cold power cycle before probing or flashing Pico."
+                return self._no_cold_advice("REFUSED: bench is armed/burned; run cold power cycle before probing or flashing Pico.")
             if self._verify_owed():
                 return "REFUSED: post-burn cold verification is still owed; verify before flashing Pico."
         except Exception as e:
@@ -5595,6 +5638,8 @@ class UIState:
             cimp_bin, "--profile", self.profile, "hunt", "run", plan_file,
             "--card", self.card_label, "--execute", "--log-dir", run_dir,
         ]
+        if discard_hold:
+            cmd.append("--discard-hold")
         want_on_poison_cont = False
         if getattr(self, "adaptive_on_poison_continue", True):
             if not self.hunt_plan_custom and mode["key"] == "adaptive":
@@ -5612,6 +5657,7 @@ class UIState:
         # Use .out (never .log) so queue globs cannot confuse launcher output with runner logs (B3)
         log_out = os.path.join(run_dir, "cimp-ui-launcher.out")
         fh = open(log_out, "a", encoding="utf-8")
+        self.hunt_stop_file = os.path.join(run_dir, "STOP")  # before the launch: after a Ctrl-C here [P] still stops this run
         try:
             self.hunt_proc = subprocess.Popen(
                 cmd, stdin=subprocess.DEVNULL, stdout=fh, stderr=subprocess.STDOUT,
@@ -5638,7 +5684,6 @@ class UIState:
 
         # Reset all hold/pre-burn/arm-check latches cleanly for the new hunt session
         self.hunt_log_dir = run_dir
-        self.hunt_stop_file = os.path.join(run_dir, "STOP")
         self.detached_hunt_run_dir = ""
         self.detached_hunt_pid = None
         self._detached_hunt_starttime = None
@@ -5755,6 +5800,7 @@ class UIState:
         buf = io.StringIO()
         with redirect_stdout(buf):
             self.tree_clean = cb._check_clean_burn_tree(REPO, log=print)
+            self.ctrl_status_t = time.time()
             self.ctrl_status = cb.probe_controller_status(self.cimp, self.profile, card_label=self.card_label)
             self.tool_shas = self.ctrl_status.get("tool_sha256") or {}
 
@@ -6147,6 +6193,7 @@ class UIState:
         self.last_clean_refusal_rc = None
         self.verify_clear_refused = False
         self.verify_clear_refused_reason = ""
+        self.verify_no_burn = False
         bad_pair_reason = ""
         bad_pair_path = ""
         bad_pair_short = ""
@@ -6378,6 +6425,8 @@ class UIState:
         # Clear any prior after-snapshot receipt before starting a fresh verification capture (T14)
         self.after_info = None
         self.after_snap_path = ""
+        self.verify_rc = None
+        self.verify_output = []
         out_dir = _profile_plans_dir(self.cimp, self.profile)
         try:
             os.makedirs(out_dir, mode=0o700, exist_ok=True)
@@ -6829,8 +6878,17 @@ class UIState:
             else:
                 eff_burn_rc = self._effective_last_burn_rc()
                 fault_tag = self._format_fault_burn_tag()
-            if _is_clean_partial_burn_rc(eff_burn_rc) and not self._is_suspect():
-                if pc:
+                # Nothing owed, no burn result, no journaled doubt, and the chip shows 0 rows: there was no burn, so no fault.
+                self.verify_no_burn = bool(
+                    not was_verify_owed and eff_burn_rc is None and not self.last_burn_is_legacy_unknown
+                    and pc and pc[0] == 0 and not self.burn_note
+                    and not (self.persisted_burn_note and self.persisted_burn_card == self.card_label)
+                )
+            if self._partial_without_fault() and not self._is_suspect():
+                if self.verify_no_burn:
+                    msg = "NOTHING PROGRAMMED (verified on cold boot): 0 of %d rows on the card. Press [4] then [G] to hunt a hold." % pc[1]
+                    note = ""
+                elif pc:
                     msg = "PARTIAL VERIFIED (%d of %d rows on card, no fault) -> press [U] to reload snap & plan rest." % pc
                     note = "PARTIAL verified (%d of %d rows on silicon, no fault) -> Stage 7 [U] to reload snap & plan rest." % pc
                 else:
@@ -8473,6 +8531,7 @@ def _ui_tick(st: UIState, poll_live: bool | None = None, on_beep=None) -> None:
             on_beep()
         st.stage = 5
         st.brief_scroll = 0
+        st._invalidate_preburn()  # an earlier check says nothing about this hold
         st.log("GOLDILOCKS HIT! Auto-advancing to Stage 5 & verifying options/controller/brief...")
         if not st.hunt_alive() and not st.detached_hunt_active():
             st.run_preburn_verification()
@@ -8864,7 +8923,8 @@ def run_interactive_burn_screen(
         except (SystemExit, ValueError, OSError) as e:
             st.verify_persist_failed = True
             persist_err_msg = (
-                "ERROR: could not persist verify-owed state (%s); do not continue! Run Stage 7 [C] then [V]." % e
+                "ERROR: could not persist verify-owed state (%s); do not continue! %s"
+                % (e, cp.burn_fault_note(outcome_rc) or "Run Stage 7 [C] then [V].")
             )
             _safe_print(red + bold + "  " + persist_err_msg + rst)
             st.log(persist_err_msg)
@@ -8943,22 +9003,11 @@ def run_interactive_burn_screen(
             "cold-cycle via Stage 7 [C], then verify physical card / load matching snapshot in Stage 1."
         )
         _safe_print(red + "  " + st.burn_note + rst)
-    elif rc == 255:
-        st.burn_note = "SSH CONNECTION LOST (rc=255). Burn state UNKNOWN; cold cycle and verify before any retry."
+    elif cp.burn_fault_note(rc):
+        st.burn_note = cp.burn_fault_note(rc)
         _safe_print(red + "  " + st.burn_note + rst)
-        _safe_print(red + bold + "  CONTROLLER MAY STILL BE ARMED; DO NOT TOUCH THE CARD! Run Stage 7 [C] then [V]." + rst)
-    elif rc < 0:
-        st.burn_note = "BURN KILLED BY SIGNAL (rc=%d, sig=%d). State UNKNOWN; cold cycle and verify." % (rc, -rc)
-        _safe_print(red + "  " + st.burn_note + rst)
-        _safe_print(red + bold + "  CONTROLLER MAY STILL BE ARMED; DO NOT TOUCH THE CARD! Run Stage 7 [C] then [V]." + rst)
-    elif rc >= 128:
-        st.burn_note = "BURN KILLED BY SIGNAL (rc=%d, sig=%d). State UNKNOWN; cold cycle and verify." % (rc, rc - 128)
-        _safe_print(red + "  " + st.burn_note + rst)
-        _safe_print(red + bold + "  CONTROLLER MAY STILL BE ARMED; DO NOT TOUCH THE CARD! Run Stage 7 [C] then [V]." + rst)
-    elif rc == vb.RC_FAULT:
-        st.burn_note = "BURN FAULT (rc=3). Cold cycle required before retrying or verifying."
-        _safe_print(red + "  " + st.burn_note + rst)
-        _safe_print(red + bold + "  CONTROLLER MAY STILL BE ARMED; DO NOT TOUCH THE CARD! Run Stage 7 [C] then [V]." + rst)
+        _safe_print(red + bold + "  CONTROLLER MAY STILL BE ARMED; DO NOT TOUCH THE CARD! Leave the power on for now, even if the" + rst)
+        _safe_print(red + bold + "  burner above says to cold-boot: a cold boot applies a half-written row for good." + rst)
     else:
         st.burn_note = "BURN STOPPED/FAULT (rc=%d). Cold cycle required before retrying or verifying." % rc
         _safe_print(red + "  " + st.burn_note + rst)
@@ -9272,6 +9321,9 @@ def run_cold_ipmi_cycle_screen(st: UIState) -> bool:
     else:
         prompt = "Type CYCLE to confirm cold power cycle via cycle.sh (anything else cancels): "
         want = "CYCLE"
+    fault_cyc = "" if force_partial_cyc else st._burn_fault_uncycled()
+    if fault_cyc:
+        print("WARNING: " + fault_cyc)
     print("-" * 78)
     print("  What this does:")
     if force_partial_cyc:
@@ -9287,6 +9339,8 @@ def run_cold_ipmi_cycle_screen(st: UIState) -> bool:
     print("      (preserves any owed cold-verify requirement until Stage 7 [V] completes).")
     if force_partial_cyc:
         print("  Reversible? NO if a partial fuse record is applied by the cold boot.")
+    elif fault_cyc:
+        print("  Reversible? NO if a row is half written: the cold boot applies it for good.")
     else:
         print("  Reversible? Yes (no fuses written; drops any live hold on the bench).")
     print("  Cancel: press empty Enter (or anything other than %r) to cancel safely." % want)
@@ -9669,7 +9723,7 @@ def _init_colors() -> dict[str, int]:
         curses.init_pair(5, curses.COLOR_CYAN, -1)
         curses.init_pair(6, curses.COLOR_MAGENTA, -1)
         curses.init_pair(7, curses.COLOR_WHITE, curses.COLOR_BLUE)
-        c["hdr"] = curses.color_pair(1) | curses.A_BOLD
+        c["hdr"] = curses.color_pair(1)  # black text: no A_BOLD, many terminals draw it as grey
         c["green"] = curses.color_pair(2) | curses.A_BOLD
         c["yellow"] = curses.color_pair(3) | curses.A_BOLD
         c["red"] = curses.color_pair(4) | curses.A_BOLD
@@ -9679,11 +9733,11 @@ def _init_colors() -> dict[str, int]:
         curses.init_pair(9, curses.COLOR_BLACK, curses.COLOR_GREEN)
         curses.init_pair(10, curses.COLOR_WHITE, curses.COLOR_RED)
         c["sel"] = curses.color_pair(7) | curses.A_BOLD
-        c["key"] = curses.color_pair(8) | curses.A_BOLD
-        c["pill_green"] = curses.color_pair(9) | curses.A_BOLD
-        c["pill_yellow"] = curses.color_pair(8) | curses.A_BOLD
+        c["key"] = curses.color_pair(8)
+        c["pill_green"] = curses.color_pair(9)
+        c["pill_yellow"] = curses.color_pair(8)
         c["pill_red"] = curses.color_pair(10) | curses.A_BOLD
-        c["pill_cyan"] = curses.color_pair(1) | curses.A_BOLD
+        c["pill_cyan"] = curses.color_pair(1)
     except curses.error:
         pass
     return c
@@ -9886,6 +9940,12 @@ def _media_acked(st) -> bool:
     return bool(getattr(st, "media_acked_card", "")) and not st._is_media_functional_owed()
 
 
+def _card_is_finished(st) -> bool:
+    """The loaded reading already has every core unlock (cores, memory, PCIe): nothing left to plan or burn."""
+    core = [it for it in (st.ext_fuses or ()) if it.get("key") in ("compute", "memory", "pcie")]
+    return bool(core) and all(it.get("has_change") is False for it in core)
+
+
 def _next_step_text(st: UIState) -> tuple[str, str]:
     """Return concise (next_step_guidance, color_key) for the current stage and live state."""
     if st._refresh_bench_conflict():
@@ -9932,6 +9992,14 @@ def _next_step_text(st: UIState) -> tuple[str, str]:
     pp_active_bn = st._get_partial_pending()
     if pp_active_bn:
         return cp.format_partial_pending_warning(pp_active_bn[0]), "red"
+    if st.stage == 7 and st.pending_burn_lock_hint:
+        vr_p = st._get_verify_required()
+        if isinstance(vr_p, dict) and vr_p.get("rc") == "pending":
+            return st.pending_burn_lock_hint, "red"
+        st.pending_burn_lock_hint = ""
+    fault_note = st._burn_fault_uncycled()
+    if fault_note:
+        return fault_note, "red"
     if st.stage == 1:
         if st.profile_unconfigured():
             return "Exit ([Q]) and run './cimp config' to configure bench & card first.", "yellow"
@@ -9991,6 +10059,8 @@ def _next_step_text(st: UIState) -> tuple[str, str]:
         if pstate == "refused":
             det = str((st.preview or {}).get("detail") or "Fix selection or capture --ext snapshot in Stage 1 [E].")
             return "PLAN REFUSED: %s" % det, "red"
+        if _card_is_finished(st):
+            return "This card is finished. Press [7], then [M] memory test or [D] diagnostics, not [V] (every core unlock is on it).", "green"
         return "Select at least one Green unlock group ([Space] or [A]).", "yellow"
     if st.stage == 3:
         if replan_needed and not st._fresh_replan_ready():
@@ -10039,14 +10109,16 @@ def _next_step_text(st: UIState) -> tuple[str, str]:
             )
             if b_cur == "stale_hold" or (b_cur == "goldilocks" and not st.goldilocks_seen):
                 if _is_foreign_cli_hold(st, st.watch_snap or {}, active_dir):
-                    return "HOLD from external CLI/other run (not started by this UI): re-verify ([5]->[R]) or DISCARD", "yellow"
-                return "hold from before this UI session: re-verify ([R]) or DISCARD", "yellow"
+                    return "Another run's hold: [V], then [R] checks it. Or [G], type DISCARD HOLD.", "yellow"
+                return "Hold from earlier: [V], then [R] checks it. Or [G], type DISCARD HOLD.", "yellow"
             return "Non-Goldilocks hold active (NOT a write window). Cold cycle ([7]->[C]) or [G] DISCARD HOLD.", "yellow"
         if st.last_hunt_rc is not None:
             low_hs = (st.last_hunt_summary or "").lower()
+            if "plan sha" in low_hs:
+                return "The plan on the bench is not the one locked here -> press [Bksp] for Stage 3, then [S] to sync it.", "yellow"
             if st.last_hunt_rc == 5 or "identity" in low_hs or "mismatch" in low_hs:
-                return "Hunt hit IDENTITY MISMATCH (card fuses changed) -> Stage 1 [R] Re-read cold snapshot.", "yellow"
-            return "Last hunt exited rc=%d. Review LAST RUN below; pick mode [1-6] + [G], or [Bksp] back." % st.last_hunt_rc, "yellow"
+                return "IDENTITY MISMATCH -> [Bksp] to Stage 1 [R] Re-read cold snapshot.", "yellow"
+            return "Last hunt exited rc=%d. Review LAST RUN above; pick mode [1-6] + [G], or [Bksp] back." % st.last_hunt_rc, "yellow"
         return "Pick mode [1-6] ([A] sub-mode), check temp/fan, press [G] and type HUNT.", "green"
     if st.stage == 5:
         if missing_id:
@@ -10078,6 +10150,20 @@ def _next_step_text(st: UIState) -> tuple[str, str]:
             and not st.ai_confirmed
         ):
             return "Review Pre-Burn Brief, then press [C] to confirm verification sign-off.", "cyan"
+        # Only when the bench tool itself read the card: a link error or a busy lock says nothing about the hold.
+        out5 = "%s\n%s" % (st.ctrl_status.get("output") or "", st.ctrl_status.get("error") or "")
+        poisoned = "controller poisoned or BAR0 dead" in out5
+        if poisoned or re.search(r"^window: closed: DSOV=0x1\b", out5, re.M):
+            held = st.has_active_hold()
+            if held and 0 < st.ctrl_status_t < _resolve_boot_log_for_snap(st.watch_snap or {}, "")[1]:
+                return "This check is older than the hold on the bench. Press [R] to check the window again.", "yellow"
+            if not held and "link to the bench was lost" in (st.last_hunt_summary or ""):
+                return "After a lost link the bench may still be hunting: press [R] again in a minute, or [4] to hunt again.", "yellow"
+            if poisoned:
+                return "The card stopped answering (poisoned): any hold is lost. Press [7] then [C] cold cycle, then hunt again in Stage 4.", "red"
+            if not held:
+                return "Write window CLOSED (DSOV=1): this card has no hold. Press [4] and hunt for one first.", "yellow"
+            return "Write window CLOSED (DSOV=1): this hold is gone. Press [7] then [C] cold cycle, then hunt again in Stage 4.", "red"
         return "Resolve WAIT/FAIL gate above (press [R] to re-check, or [Bksp] to go back).", "yellow"
     if st.stage == 6:
         if missing_id:
@@ -10112,11 +10198,6 @@ def _next_step_text(st: UIState) -> tuple[str, str]:
             return "Burn/arm done -> press [Enter] or [7] for Stage 7 [C] Cold Cycle & [V] Verify.", "cyan"
         return "Gates not ready -> press [Bksp] to Stage 5 and complete [R] VerifyAll + [C] Confirm.", "yellow"
     # Stage 7
-    if st.pending_burn_lock_hint:
-        vr_p = st._get_verify_required()
-        if isinstance(vr_p, dict) and vr_p.get("rc") == "pending":
-            return st.pending_burn_lock_hint, "red"
-        st.pending_burn_lock_hint = ""
     if st._armed_or_cold_cycle_required():
         return "Step 1: Press [C] for verified cold power cycle (45s off-wait floor, normal boot).", "yellow"
     if st.verify_clear_refused and st._verify_owed():
@@ -10167,8 +10248,7 @@ def _next_step_text(st: UIState) -> tuple[str, str]:
             "no retries without owner review ([S] AckSuspect)." % rc_lbl
         ), "red"
     if st.verify_rc == vb.RC_PARTIAL and st.after_snap_path and st.after_info:
-        eff_burn_rc = st._effective_last_burn_rc()
-        if _is_clean_partial_burn_rc(eff_burn_rc) and not st._is_suspect():
+        if st._partial_without_fault() and not st._is_suspect():
             _pc0 = _parse_partial_counts(st.verify_output)
             if _pc0 and _pc0[0] == 0:
                 return "NOTHING PROGRAMMED (verified on cold boot): press [4] then [G] for a fresh hold with the same plan.", "yellow"
@@ -10197,6 +10277,9 @@ def _next_step_text(st: UIState) -> tuple[str, str]:
         return "ALL TARGETS VERIFIED ON COLD BOOT! Safe to press [Q] to quit.", "green"
     if st.suspect_acked:
         return "SUSPECT acknowledged and cleared. Capture a fresh cold snapshot (Stage 1 [R]) or press [4] for a fresh hunt.", "cyan"
+    if (_card_is_finished(st) and st.burn_rc is None and st.last_burn_rc_for_verify is None
+            and not st.last_burn_is_legacy_unknown and st.last_clean_refusal_rc is None):
+        return "This card is finished. [M] memory test, [D] diagnostics; [V] is only for right after a burn.", "green"
     if not st.cold_cycled or not st.cycle_boot_id:
         return "Step 1: Press [C] for verified cold power cycle (45s off-wait floor, normal boot).", "yellow"
     if st.last_clean_refusal_rc == vb.RC_WRONG_CARD:
@@ -10484,6 +10567,11 @@ def _draw_stage1(scr, st: UIState, col: dict[str, int], top: int, bot: int) -> N
                     if ry > bot:
                         break
                     _safe_add(scr, ry, rx + 2, pln, col["red"] | curses.A_REVERSE, rw - 2); ry += 1
+            elif st._burn_fault_uncycled():
+                for pln in _wrap_text(st._burn_fault_uncycled(), rw - 2, max_lines=3):
+                    if ry > bot:
+                        break
+                    _safe_add(scr, ry, rx + 2, pln, col["red"] | curses.A_REVERSE, rw - 2); ry += 1
             elif st._armed_or_cold_cycle_required():
                 _safe_add(scr, ry, rx + 2, "COLD CYCLE REQUIRED (bench armed/burned) -> Stage 7 [C].", col["yellow"], rw - 2); ry += 1
             elif st._is_suspect():
@@ -10521,13 +10609,13 @@ def _draw_stage1(scr, st: UIState, col: dict[str, int], top: int, bot: int) -> N
         and not st._verify_owed()
     )
     if not suppress_last_burn and st.burn_note and ry <= bot:
-        for ln in _wrap_text("Last burn (%s): %s" % (st.card_label, st.burn_note), rw - 2, max_lines=2):
+        for ln in _wrap_text("Last burn (%s): %s" % (st.card_label, st._past_burn_note(st.burn_note)), rw - 2, max_lines=2):
             if ry > bot:
                 break
             _safe_add(scr, ry, rx + 2, ln, col["yellow"], rw - 2)
             ry += 1
     elif not suppress_last_burn and st.persisted_burn_note and st.persisted_burn_card == st.card_label and ry <= bot:
-        for ln in _wrap_text("Earlier session (%s): %s" % (st.persisted_burn_card, st.persisted_burn_note), rw - 2, max_lines=2):
+        for ln in _wrap_text("Earlier session (%s): %s" % (st.persisted_burn_card, st._past_burn_note(st.persisted_burn_note)), rw - 2, max_lines=2):
             if ry > bot:
                 break
             _safe_add(scr, ry, rx + 2, ln, col["dim"], rw - 2)
@@ -10904,9 +10992,9 @@ def _draw_stage4(scr, st: UIState, col: dict[str, int], top: int, bot: int) -> N
     ph_name, ph_words = ws.get("phase", ("IDLE", "no logs"))
     if bucket == "stale_hold":
         ph_display = (
-            "HOLD (external CLI/other run, not this UI: [5]->[R])"
+            "HOLD (external CLI/other run, not this UI: [V] then [R])"
             if foreign_cli_hold else
-            "HOLD (hold from before this UI session: [5]->[R])"
+            "HOLD (hold from before this UI session: [V] then [R])"
         )
         ph_attr = col["yellow"]
     elif (not running and not detached and st.last_hunt_rc is not None
@@ -10986,7 +11074,9 @@ def _draw_stage4(scr, st: UIState, col: dict[str, int], top: int, bot: int) -> N
 
     if st.last_hunt_summary and ly < bot - 1:
         _lr_w = lw if wide else max(20, w - 4)
-        _safe_add(scr, ly, 2, "LAST RUN: %s" % st.last_hunt_summary, col["yellow"], _lr_w); ly += 1
+        # Wrapped, not clipped: the end of the line says what to do next.
+        for _lr in _wrap_text("LAST RUN: %s" % st.last_hunt_summary, _lr_w, max_lines=3)[:max(1, bot - 1 - ly)]:
+            _safe_add(scr, ly, 2, _lr, col["yellow"], _lr_w); ly += 1
 
     if wide:
         ry = y
@@ -11074,9 +11164,11 @@ def _draw_stage5(scr, st: UIState, col: dict[str, int], top: int, bot: int) -> N
     cs = st.ctrl_status or {}
     probed = st.ctrl_status is not None
     pp_s5 = bool(st._get_partial_pending())
+    fault_s5 = bool(st._burn_fault_uncycled())
     consumed_txt = ("CONSUMED / PARTIAL ROW PENDING: owner decision; do NOT cold-boot" if pp_s5
+                    else "CONSUMED / KEEP THE POWER ON: read RECOVERY.md first" if fault_s5
                     else "CONSUMED / cold-boot required (Stage 7 [C])")
-    ac_tail = "window consumed" if pp_s5 else "window consumed: cold-cycle before burn"
+    ac_tail = "window consumed" if (pp_s5 or fault_s5) else "window consumed: cold-cycle before burn"
     gates = [
         ("Live Goldilocks Window (vfi_burn status)",
          (False if (st.window_consumed or st.require_cold_cycle) else cs.get("window_open"))
@@ -11182,7 +11274,7 @@ def _draw_stage6_launcher(scr, st: UIState, col: dict[str, int], top: int, bot: 
     else:
         y += 1
     ready, why = st.preburn_ready_for_stage6()
-    pp_s6 = bool(st._get_partial_pending())
+    pp_s6 = bool(st._get_partial_pending() or st._burn_fault_uncycled())
     plan_src = st.preburn_brief or st.prehunt_brief or ((st.preview or {}).get("plan") or {})
     recs = plan_src.get("records") or []
     col_writes = plan_src.get("column_writes") or []
@@ -11281,14 +11373,14 @@ def _draw_stage6_launcher(scr, st: UIState, col: dict[str, int], top: int, bot: 
                 ); y += 2
 
     if st.burn_rc is not None and st.burn_note and y <= bot:
-        for ln in _wrap_text("Last burn result (%s): %s" % (st.card_label, st.burn_note), mw, max_lines=2):
+        for ln in _wrap_text("Last burn result (%s): %s" % (st.card_label, st._past_burn_note(st.burn_note)), mw, max_lines=2):
             if y > bot:
                 break
             _safe_add(scr, y, 4, ln, col["green"] if st.burn_rc == 0 else col["yellow"], mw); y += 1
         if y <= bot and not pp_s6:
             _safe_add(scr, y, 4, "Press [7] or [Enter] for Stage 7: Cold Power Cycle & Verification.", col["cyan"], mw)
     elif st.persisted_burn_note and st.persisted_burn_card == st.card_label and y <= bot:
-        for ln in _wrap_text("Earlier session (%s): %s" % (st.persisted_burn_card, st.persisted_burn_note), mw, max_lines=2):
+        for ln in _wrap_text("Earlier session (%s): %s" % (st.persisted_burn_card, st._past_burn_note(st.persisted_burn_note)), mw, max_lines=2):
             if y > bot:
                 break
             _safe_add(scr, y, 4, ln, col["dim"], mw); y += 1
@@ -11354,8 +11446,14 @@ def _draw_stage7(scr, st: UIState, col: dict[str, int], top: int, bot: int) -> N
     eff_off, off_over_cap, off_note = _offwait_info(st.eff)
     _safe_add(scr, y, 2, "STAGE 7: COLD CYCLE & VERIFY RECEIPT", col["cyan"], lw); y += 1
     pp_s7 = st._get_partial_pending()
+    fault_s7 = st._burn_fault_uncycled()
     if pp_s7:
         for pln in _wrap_text(cp.format_partial_pending_warning(pp_s7[0]), lw - 2, max_lines=3):
+            if y > bot:
+                break
+            _safe_add(scr, y, 4, pln, col["red"] | curses.A_REVERSE, lw - 2); y += 1
+    elif fault_s7:
+        for pln in _wrap_text(fault_s7, lw - 2, max_lines=4):
             if y > bot:
                 break
             _safe_add(scr, y, 4, pln, col["red"] | curses.A_REVERSE, lw - 2); y += 1
@@ -11401,7 +11499,8 @@ def _draw_stage7(scr, st: UIState, col: dict[str, int], top: int, bot: int) -> N
     if st.verify_persist_failed and y <= bot:
         _safe_add(
             scr, y, 4,
-            "[PERSIST ERROR] verify-owed state failed to save; run [C] then [V]!",
+            "[PERSIST ERROR] verify-owed state failed to save; %s!"
+            % ("keep the power on" if (pp_s7 or fault_s7) else "run [C] then [V]"),
             col["red"] | curses.A_REVERSE, lw - 2,
         )
         y += 1
@@ -11444,7 +11543,8 @@ def _draw_stage7(scr, st: UIState, col: dict[str, int], top: int, bot: int) -> N
                     _safe_add(scr, y, 4, sln, col["yellow"], lw - 2); y += 1
                 y += 1
             else:
-                _safe_add(scr, y, 4, "   Status: COLD VERIFY OWED (run [C] first, then [V])", col["yellow"], lw - 2); y += 2
+                _safe_add(scr, y, 4, "   Status: COLD VERIFY OWED (%s)" % (
+                    "read RECOVERY.md first" if (pp_s7 or fault_s7) else "run [C] first, then [V]"), col["yellow"], lw - 2); y += 2
             for oln in _stage7_owed_entry_lines(st):
                 if y > bot:
                     break
@@ -11513,8 +11613,7 @@ def _draw_stage7(scr, st: UIState, col: dict[str, int], top: int, bot: int) -> N
             y += 1
     elif st.verify_rc == vb.RC_PARTIAL:
         pc = _parse_partial_counts(st.verify_output)
-        eff_burn_rc = st._effective_last_burn_rc()
-        is_clean_p = _is_clean_partial_burn_rc(eff_burn_rc)
+        is_clean_p = st._partial_without_fault()
         if is_clean_p and pc and pc[0] == 0 and not st._is_suspect():
             _safe_add(scr, y, 4, "NOTHING PROGRAMMED (verified on cold boot): 0 of %d rows on the card" % pc[1],
                       col["yellow"] | curses.A_REVERSE, lw - 2); y += 1
@@ -11872,7 +11971,7 @@ def _draw_help_overlay(scr, st: UIState, col: dict[str, int]) -> None:
         "DISCARD HOLD  Stage 1 [P] / 4 [G] / 7 [C]: drop active hold (exact uppercase).",
         "ARM-CHECK     Stage 5 [A]: silicon dry-run; USES UP HOLD (exact uppercase).",
         "Yellow rows  Stage 6 TTY: covered by BURN <n> + GO <row>, or Stage 6 [A] BURN ALL (no separate ENABLE line).",
-        "Red rows     Stage 6 TTY: covered by BURN <n> + GO <row>, or Stage 6 [A] BURN ALL (auto A100 preflight for 0x20B5)."
+        "Red rows     Stage 6 TTY: covered by BURN <n> + GO <row>, or Stage 6 [A] BURN ALL (auto A100 preflight for 0x20B5).",
         "BURN ALL      Stage 6 [A]: continuous burn (Green/Yellow/Red) without per-row GO (exact uppercase).",
         "BURN <n>      Stage 6 TTY: arm OTP controller for <n> rows (exact uppercase).",
         "GO <row>      Stage 6 TTY: confirm exact row number per row (case-insensitive spacing; typos re-prompt).",
@@ -13447,7 +13546,14 @@ def _curses_main(scr, st: UIState) -> int:
         except (ValueError, OSError):
             pass
     try:
-        return _curses_loop(scr, st)
+        while True:
+            try:
+                return _curses_loop(scr, st)
+            except KeyboardInterrupt:
+                # Ctrl-C outside a question (while drawing, or in the middle of an action): keep the console, no traceback.
+                # A check that was cut short proves nothing, so the pre-burn gates start over.
+                st._invalidate_preburn()
+                st.log("Ctrl-C: any check in progress was cancelled; a running hunt keeps going. Press [Q] to quit.")
     except curses.error:
         if _tty_gone(scr, st):
             _mark_tty_terminated(st)
@@ -13835,6 +13941,8 @@ def _curses_loop(scr, st: UIState) -> int:
             pp_q = st._get_partial_pending()
             if pp_q:
                 state_desc = cp.format_partial_pending_warning(pp_q[0]) + " Burnstate marker stays persisted on disk."
+            elif st._burn_fault_uncycled():
+                state_desc = st._burn_fault_uncycled() + " Quitting does not touch the power."
             elif st._armed_or_cold_cycle_required():
                 state_desc = "Bench is armed/burned and still requires a cold cycle (Stage 7 [C] or ./cimp cycle). Burnstate marker stays persisted on disk."
             elif st._verify_owed():
@@ -13979,6 +14087,16 @@ def _curses_loop(scr, st: UIState) -> int:
                     print("\nCiMP was updated on disk (%s). Exiting UI now so you can restart `./cimp start` on the new build." % res["new"]["display"])
                 except OSError:
                     pass
+        except KeyboardInterrupt:
+            st.update_applied = True
+            exit_rc = 2
+            prompt_tail = "exit CiMP UI"
+            st.log("CiMP update interrupted (Ctrl-C).")
+            try:
+                print("\nUpdate interrupted (Ctrl-C). CiMP closes now, because its files may have changed. Start it again with "
+                      "`./cimp start`; if that reports a problem, look at `git status`.")
+            except OSError:
+                pass
         except Exception as e:
             err_clean = cupd.redact_text(str(e))
             changed = bool(getattr(e, "checkout_changed", False))
@@ -14282,7 +14400,7 @@ def _curses_loop(scr, st: UIState) -> int:
             st.log("Opt-in live Pico temp polling: %s" % ("ON" if st.live_temp_enabled else "OFF"))
             continue
 
-        # Global stage jumps (Stage 4 uses 1-5 for hunt modes and blocks direct 4->6/7)
+        # Global stage jumps (Stage 4 uses 1-6 for hunt modes; it has its own [7])
         if st.stage != 4 and ord("1") <= ch <= ord("7"):
             st.stage = ch - ord("0")
             st.brief_scroll = 0
@@ -14392,16 +14510,16 @@ def _curses_loop(scr, st: UIState) -> int:
                     _sw_block = "controller bench lock is busy (another hunt/burn/cycle is active)."
                 elif _bs_corrupt:
                     _sw_block = "bench-burnstate.json is unreadable/corrupt; resolve burnstate before switching modes."
-                elif st.has_active_hold():
-                    _sw_block = "an unburned 8 GB hold is active; burn or discard hold first."
                 elif st._armed_or_cold_cycle_required():
                     _sw_block = "bench was armed/burned on this boot; run Stage 7 [C] cold cycle first."
                 elif st._verify_owed():
                     _sw_block = "Stage 7 [V] cold verify is owed on this bench."
                 elif st._is_suspect() or st._get_partial_pending():
                     _sw_block = "unresolved suspect/partial-burn state on this bench."
+                elif st.has_active_hold():
+                    _sw_block = "an unburned 8 GB hold is on record: Stage 7 [C], type DISCARD HOLD."
                 if _sw_block:
-                    st.log("REFUSED: cannot switch to 10 GB mode while %s" % _sw_block)
+                    st.log(st._no_cold_advice("REFUSED: cannot switch to 10 GB mode while %s" % _sw_block))
                 else:
                     try:
                         st.reload_profile()
@@ -14695,11 +14813,12 @@ def _curses_loop(scr, st: UIState) -> int:
                     if ans is not None:
                         st.set_custom_hunt_plan(ans)
             elif ch == ord("7"):
-                if st._armed_or_cold_cycle_required() or st._verify_owed() or st._is_suspect() or st._is_media_functional_owed() or st.has_active_hold():
+                if (st._armed_or_cold_cycle_required() or st._verify_owed() or st._is_suspect() or st._is_media_functional_owed()
+                        or st.has_active_hold() or not (st.hunt_alive() or st.detached_hunt_active())):
                     st.stage = 7
                     st.brief_scroll = 0
                 else:
-                    st.log("Direct jump 4->7 is only available when cold cycle, verify, suspect ack, or hold discard is needed.")
+                    st.log("A hunt is running: press [P] to stop it, then [7].")
             elif ch in (ord("t"), ord("T")):
                 st.trace_probe_on = not st.trace_probe_on
                 st.log("Probe mode: %s" % (
@@ -14754,8 +14873,10 @@ def _curses_loop(scr, st: UIState) -> int:
                             shot_cap, tmin, tstart),
                     ]
                     if has_hold:
-                        explain.append("WARNING: an active hold exists on the bench; launching a new hunt discards it.")
-                    explain.append("Reversible? Yes (glitch hunt only; pauses automatically on Goldilocks hold).")
+                        explain.append("WARNING: an active hold exists on the bench; this power-cycles the bench and the hold is gone.")
+                        explain.append("Reversible? No, only another hunt can find a new hold. Nothing is written to the card.")
+                    else:
+                        explain.append("Reversible? Yes (glitch hunt only; pauses automatically on Goldilocks hold).")
                     explain.append("Cancel: press Esc or empty Enter to cancel safely.")
                     ans = _call_prompt(
                         scr,
@@ -16559,12 +16680,14 @@ def main(cimp_mod, profile: str, argv: list[str]) -> int:
         st_8g._was_tty = _stdin_is_live_tty()
         prev_hup = None
         prev_term = None
+        prev_tstp = None
 
         def _on_term(_signum: int, _frame) -> None:
             _mark_tty_terminated(st_8g)
 
         sig_installed = False
         try:
+            prev_tstp = signal.signal(signal.SIGTSTP, signal.SIG_IGN)  # Ctrl-Z (undo on Windows) must not suspend curses inside a typed question
             prev_hup = signal.signal(signal.SIGHUP, _on_term)
             prev_term = signal.signal(signal.SIGTERM, _on_term)
             sig_installed = True
@@ -16619,6 +16742,11 @@ def main(cimp_mod, profile: str, argv: list[str]) -> int:
             _set_bracketed_paste(False)
             st_8g._sig_installed = False
             _ACTIVE_TERMINATED = False
+            if prev_tstp is not None:
+                try:
+                    signal.signal(signal.SIGTSTP, prev_tstp)
+                except (ValueError, OSError):
+                    pass
             if prev_hup is not None:
                 try:
                     signal.signal(signal.SIGHUP, prev_hup)

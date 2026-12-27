@@ -6234,8 +6234,42 @@ HALF_TAKE_NOTE = (
 
 
 def half_take_note(rc_val) -> str:
-    """Partial-row warning appended to verify-owed refusals after a fault (rc 3) or a stop (rc 2)."""
-    return HALF_TAKE_NOTE if rc_val in (2, 3) else ""
+    """Partial-row warning appended to verify-owed refusals after a stop (rc 2), a fault (rc 3) or a burn that was cut off."""
+    return HALF_TAKE_NOTE if rc_val == 2 or burn_fault_note(rc_val) else ""
+
+
+def burn_fault_note(rc_val) -> str:
+    """What to do first after a burn that may have ended inside a row: a fault, a lost connection, a signal, or no result
+    at all ("pending"); else "". The instruction comes first, so a narrow screen keeps it."""
+    if rc_val == "pending":
+        why = "BURN NOT FINISHED (CiMP was closed during it)"
+    elif not isinstance(rc_val, int) or isinstance(rc_val, bool):
+        return ""
+    elif rc_val == 3:
+        why = "BURN FAULT (rc=3)"
+    elif rc_val == 255:
+        why = "SSH CONNECTION LOST DURING THE BURN (rc=255)"
+    elif rc_val < 0 or rc_val >= 128:
+        why = "BURN KILLED BY A SIGNAL (rc=%d)" % rc_val
+    else:
+        return ""
+    return "KEEP THE POWER ON: %s, a row may be half written. Copy the journal and read RECOVERY.md before a cold cycle." % why
+
+
+def burn_fault_uncycled(cimp_mod, profile: str, bs: dict) -> str:
+    """burn_fault_note() for the burn that armed this boot, whichever card it was, until a cold cycle is recorded; else ""."""
+    armed = str(bs.get("armed_boot_id") or "").strip()
+    if not armed or armed in _SENTINEL_ARMED:
+        return ""
+    for vr in _extract_vr_list(bs):
+        if str(vr.get("burn_boot_id") or armed).strip() != armed:
+            continue
+        rc_val = vr.get("rc")
+        if rc_val == "pending" and _pending_burn_pid_alive(vr) and _controller_lock_held_elsewhere(cimp_mod, profile):
+            return "KEEP THE POWER ON: a burn is still open in another window (pid %s). Answer GO or STOP there." % vr.get("wrapper_pid")
+        if burn_fault_note(rc_val):
+            return burn_fault_note(rc_val)
+    return ""
 
 
 def _controller_lock_held_elsewhere(cimp_mod, profile: str) -> bool:

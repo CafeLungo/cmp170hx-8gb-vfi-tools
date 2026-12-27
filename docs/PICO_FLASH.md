@@ -16,6 +16,7 @@ factory RP2350 BOOTSEL state to a live-verified `fw=lab-psr1-push3` bench contro
    ./cimp pico flash --board pico2_w --card-parked   # configured SSH bench (confirm card off/parked)
    ./cimp pico flash --board pico2_w --local  # attached directly to this machine
    ```
+   The first form runs with the bench's Python. On a new bench, run `./cimp pico setup-host` once before it.
    Choose `--board pico2` for official Pico 2 (non-W), `--board pico2_w` for official Pico 2 W (RP2350A), or
    `--board rp2350b` for Waveshare RP2350B-Plus-W / QFN-80 RP2350B boards.
 3. **Check live campaign readiness anytime (read-only):**

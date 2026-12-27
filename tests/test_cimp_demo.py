@@ -192,6 +192,11 @@ class TestDemoReplayAndObserver(unittest.TestCase):
                         if fp.is_file() and fp.parent.name != "blocked-bin":
                             all_payload_texts.append(fp.read_text(encoding="utf-8", errors="replace"))
 
+                # The page shows what the card has now; the planned count counts only after the verified burn
+                self.assertEqual({k: v["bench"]["sm_active"] for k, v in seen_states.items()},
+                                 {"intake": 70, "hunt": 70, "hold": 70, "burn": 70, "verify": 126})
+                self.assertEqual({v["bench"]["sm_ceiling"] for v in seen_states.values()}, {126})
+
                 # Verify real end-to-end stage progression
                 self.assertEqual(seen_states["intake"]["bench"]["pci_did"], "0x20c2")
                 self.assertEqual(seen_states["hunt"]["pipeline"]["current_stage"], 4)

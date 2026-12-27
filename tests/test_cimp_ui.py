@@ -9,6 +9,7 @@ if _tdir_g not in _sys_g.path:
 import _hw_guard as _HW_GUARD  # noqa: E402
 _HW_GUARD.bootstrap_test_process(__file__)
 import argparse
+import copy
 import errno
 import fcntl
 import io
@@ -25,6 +26,7 @@ import tempfile
 import termios
 import time
 import unittest
+from collections import defaultdict
 from contextlib import redirect_stdout
 from unittest import mock
 
@@ -565,11 +567,13 @@ class TestStage4WatchCompassAndHuntControl(_EnvIsolatedTestCase):
         # Factored _ui_tick auto-advances 4 -> 5 and NEVER invokes cb.cmd_run
         st.stage = 4
         st._auto_advanced_hold = False
+        st.ctrl_status, st.ctrl_status_t = {"output": "window: closed: DSOV=0x1 (want 0: inside the window)"}, 1.0
         with mock.patch.object(cb, "cmd_run", side_effect=AssertionError("must never auto-burn")), \
              mock.patch.object(st, "run_preburn_verification", return_value=True) as m_ver:
             ui._ui_tick(st, poll_live=False)
         self.assertEqual(st.stage, 5)
         self.assertTrue(m_ver.called)
+        self.assertIsNone(st.ctrl_status, "a check from before the hold must not stay on the screen")
 
         # 2. STALL DSOV0 HELD (rc 15) must NOT trigger goldilocks or auto-advance
         stall_body = tc.BOOT + (
@@ -1317,6 +1321,72 @@ class TestHardeningGatesT1ThroughT9(_EnvIsolatedTestCase):
         self.assertFalse(st_c.cold_cycled)
         self.assertEqual(st_c.cycle_boot_id, "")
 
+    def test_discard_hold_hunt_may_only_discard_an_unburned_hold(self):
+        """The runner refuses to reuse a held card, so DISCARD HOLD asks it to power-cycle that hold away; never --force-cycle,
+        which would also power-cycle a card that is still armed."""
+        cmds: list[list[str]] = []
+        real_popen = subprocess.Popen
+
+        def fake_popen(cmd, **kwargs):
+            if isinstance(cmd, (list, tuple)) and cmd and str(cmd[0]).endswith("/cimp"):
+                cmds.append(list(cmd))
+                return _AliveHuntProc()
+            return real_popen(cmd, **kwargs)
+
+        for discard in (False, True):
+            st = self._make_ready_state()
+            st.goldilocks_seen = discard
+            with mock.patch.object(ui.subprocess, "Popen", side_effect=fake_popen):
+                self.assertTrue(st.start_hunt(discard_hold=discard, check_locks=False, check_remote_plan=False), st.status_msg)
+            self.assertEqual("--discard-hold" in cmds[-1], discard)
+            self.assertNotIn("--force-cycle", cmds[-1])
+            st.hunt_proc = None
+
+    def test_ctrl_c_right_after_a_launch_leaves_p_aimed_at_the_new_hunt(self):
+        st = self._make_ready_state()
+        old = os.path.join(self.home, "logs", "aio-slow-20000101T070000")
+        os.makedirs(old, exist_ok=True)
+        st.hunt_stop_file = os.path.join(old, "STOP")
+        real_popen, runs = subprocess.Popen, []
+
+        def interrupted_popen(cmd, **kwargs):
+            if isinstance(cmd, (list, tuple)) and cmd and str(cmd[0]).endswith("/cimp"):
+                runs.append(cmd[cmd.index("--log-dir") + 1])
+                raise KeyboardInterrupt()
+            return real_popen(cmd, **kwargs)
+
+        with mock.patch.object(ui.subprocess, "Popen", side_effect=interrupted_popen):
+            with self.assertRaises(KeyboardInterrupt):
+                st.start_hunt(check_locks=False, check_remote_plan=False)
+        st.pause_hunt_graceful()
+        self.assertTrue(os.path.isfile(os.path.join(runs[0], "STOP")), st.status_msg)
+        self.assertFalse(os.path.exists(os.path.join(old, "STOP")))
+
+    def test_finished_card_and_wrong_card_type_get_plain_next_steps(self):
+        self._save_profile()
+        st = ui.UIState(cimp_mod, "default", card_label="t1", snap_path=self.snap_copy, start_stage=2)
+        st.stage, st.preview = 2, {"state": "empty"}
+        for todo, want, want7 in ((None, "Press [7], then [M]", "[M] memory test, [D]"), ("nvdec", "Press [7], then [M]", "[M] memory test, [D]"),
+                                  ("compute", "Select at least one Green", "Step 1: Press [C]"), ("memory", "Select at least one Green", "Step 1: Press [C]"),
+                                  ("pcie", "Select at least one Green", "Step 1: Press [C]")):
+            st.ext_fuses = [{"key": k, "has_change": k == todo} for k in ("compute", "memory", "pcie", "nvdec")]
+            st.stage = 2
+            self.assertIn(want, ui._next_step_text(st)[0])
+            st.stage = 7
+            self.assertIn(want7, ui._next_step_text(st)[0])
+        # an extra burned on a finished card: the cold cycle and the check come first again
+        st.ext_fuses, st.burn_rc = [{"key": k, "has_change": False} for k in ("compute", "memory", "pcie")], 0
+        self.assertNotIn("[M] memory test", ui._next_step_text(st)[0])
+        st.burn_rc, st.stage = None, 2
+        for why, hint in (("expected one 10de:20c2 or 10de:20b5 card, found 0", True), ("expected one 10de:20c2 or 10de:20b5 card, found 2", False),
+                          ("0000:01:00.0 is 0x10de:0x2082, not 10de:20c2 or 10de:20b5", True),
+                          ("0000:01:00.0 is 0x10de:0x1eb8, not 10de:20c2 or 10de:20b5", False)):
+            with mock.patch.object(st, "_check_persisted_boot_unconsumed", return_value=(True, "")), \
+                 mock.patch.object(st, "_enforce_bench_gate", return_value=(True, "", {})), \
+                 mock.patch.object(cp, "capture_cold_snapshot", side_effect=SystemExit("REFUSED: " + why)):
+                self.assertFalse(st.capture_live_snapshot())
+            self.assertEqual(st.status_msg.startswith("Cold read failed (10 GB card? Press [0])"), hint, st.status_msg)
+
     def test_t3_cold_cycled_and_cycle_boot_id_cleared_and_verify_gates(self):
         self._save_profile()
         st = ui.UIState(cimp_mod, "default", card_label="t1", snap_path=self.snap_copy)
@@ -1635,7 +1705,7 @@ class TestHardeningGatesT1ThroughT9(_EnvIsolatedTestCase):
         def mark_persisted(st):
             cb.mark_boot_armed(cimp_mod, "default", "t1", "bid-branch", "burn")
             return lambda: cb.clear_burnstate(cimp_mod, "default", "t1")
-        check_blocked("persisted_burnstate", mark_persisted, "burnstate")
+        check_blocked("persisted_burnstate", mark_persisted, "KEEP THE POWER ON: BURN NOT FINISHED")
 
     def test_t9_burn_screen_rc_matrix_and_no_complete_partial_or_no_step(self):
         # Full burn rc=0 and test-row burn rc=0 both pass complete_partial=False and no_step=False
@@ -1881,6 +1951,35 @@ class TestHardeningGatesT1ThroughT9(_EnvIsolatedTestCase):
         self.assertEqual(rc, vb.RC_FAULT)
         self.assertTrue(st.require_cold_cycle)
         self.assertEqual(st.burn_boot_id, "bid-1")
+
+        # A half-written row must not be cold-booted by habit: note, NEXT and the [C] question all say so first
+        note = cp.burn_fault_note(vb.RC_FAULT)
+        self.assertEqual(st.burn_note, note)
+        for stage in range(1, 8):
+            st.stage = stage
+            self.assertEqual(ui._next_step_text(st), (note, "red"), stage)
+        col = defaultdict(int)
+        for draw in (ui._draw_stage1, ui._draw_stage5, ui._draw_stage6_launcher, ui._draw_stage7):
+            scr = _StubScreen(40, 200)
+            draw(scr, st, col, 3, 38)
+            txt = " ".join(t for _, _, t in scr.drawn)
+            self.assertIn("KEEP THE POWER ON", txt, draw.__name__)
+            for bad in ("COLD CYCLE REQUIRED", "cold-boot required", "run [C] first", "Press [7] or [Enter] for Stage 7: Cold"):
+                self.assertNotIn(bad, txt, draw.__name__)
+        self.assertIn(note, st._no_cold_advice("cold-cycle now"))
+        disk = cp.load_burnstate(cimp_mod, "default", "t1")
+        for rc_x, warns in ((vb.RC_FAULT, True), (vb.RC_ABORTED, False)):
+            buf_c = io.StringIO()
+            for vr_d in [disk["verify_required"], *disk.get("verify_required_list", [])]:
+                vr_d["rc"] = rc_x
+            with mock.patch.object(ui, "_load_burnstate_safe", return_value=copy.deepcopy(disk)), \
+                 mock.patch.object(ui, "probe_bench_locks_free", return_value=(True, "ok")), \
+                 mock.patch.object(ui, "read_bench_boot_id", return_value="bid-1"), \
+                 mock.patch.object(ui.subprocess, "run", side_effect=AssertionError("must not power off")), \
+                 mock.patch("builtins.input", return_value=""), redirect_stdout(buf_c):
+                self.assertFalse(ui.run_cold_ipmi_cycle_screen(st))
+            self.assertEqual("WARNING: " + note in buf_c.getvalue(), warns)
+            self.assertEqual("Reversible? NO if a row is half written" in buf_c.getvalue(), warns)
 
         # Both start_hunt(discard_hold=True) and power_on_bench(discard_hold=True) MUST refuse
         with mock.patch.object(ui, "read_bench_boot_id", return_value="bid-1"), \
@@ -4235,6 +4334,40 @@ class TestUxHbmAndStageGates(_EnvIsolatedTestCase):
         self.assertEqual(m_ki_prompt.call_count, 3)
         self.assertEqual(st.detached_stop_hint, os.path.join(rdir, "STOP"))
 
+    def test_ctrl_c_while_drawing_keeps_the_console_and_the_quit_question(self):
+        """Ctrl-C lands in a redraw as often as in the key wait; it must not end in a traceback or skip the quit question."""
+        self._save_profile()
+        st = ui.UIState(cimp_mod, "default", card_label="t1", snap_path=self.snap_copy, start_stage=1)
+        keys = []
+
+        class _QuitScreen(_OverlayStubScreen):
+            def getch(self):
+                keys.append(1)
+                return ord("q")
+
+        real, hits = ui._draw_stage1, []
+
+        def draw_once_interrupted(*a, **k):
+            hits.append(1)
+            if len(hits) == 1:
+                raise KeyboardInterrupt()
+            return real(*a, **k)
+
+        st.ai_confirmed, st.ctrl_status = True, {"ok": True}
+        with mock.patch.object(ui.curses, "noecho"), \
+             mock.patch.object(ui.curses, "cbreak"), \
+             mock.patch.object(ui.curses, "curs_set"), \
+             mock.patch.object(ui.curses, "has_colors", return_value=False), \
+             mock.patch.object(ui, "_ui_tick"), \
+             mock.patch.object(ui, "_draw_stage1", side_effect=draw_once_interrupted):
+            rc = ui._curses_main(_QuitScreen(h=42, w=130), st)
+        self.assertEqual(rc, 0)
+        self.assertGreaterEqual(len(hits), 2)
+        self.assertTrue(keys, "the console must still be there to take the next key")
+        self.assertTrue(any("Ctrl-C" in str(x) for x in st.activity))
+        self.assertFalse(st.ai_confirmed)
+        self.assertIsNone(st.ctrl_status, "a check that Ctrl-C cut short must not leave its gates open")
+
     def test_stage4_t8_t9_custom_hunt_plan_validation_naming_and_exit_summary(self):
         self._save_profile()
 
@@ -4280,7 +4413,9 @@ class TestUxHbmAndStageGates(_EnvIsolatedTestCase):
         self.assertIn("Temp gate", st.last_hunt_summary)
         scr_ok = _StubScreen(36, 120)
         ui._draw_stage4(scr_ok, st, self._col(), 3, 32)
-        self.assertTrue(any("LAST RUN:" in t for _, _, t in scr_ok.drawn))
+        drawn = [t for _, _, t in scr_ok.drawn]
+        at = next(i for i, t in enumerate(drawn) if t.startswith("LAST RUN:"))
+        self.assertIn(st.last_hunt_summary, " ".join(drawn[at:at + 3]))  # all of it, not cut off at the panel edge
 
     def test_stage6_t17_t21_t22_burn_words_pretouch_ctrlc_calm_rc2_and_persisted_last_burn(self):
         self._save_profile()
@@ -4341,6 +4476,46 @@ class TestUxHbmAndStageGates(_EnvIsolatedTestCase):
         st_reloaded = ui.UIState(cimp_mod, "default", card_label="t1", snap_path=self.snap_copy)
         self.assertEqual(st_reloaded.persisted_burn_rc, vb.RC_ABORTED)
         self.assertIn("ABORTED", st_reloaded.persisted_burn_note)
+
+    def test_stage7_verify_without_any_burn_says_nothing_programmed_not_fault(self):
+        """[C] then [V] on a card that was never burned: no 'AFTER FAULT', no 'suspect'. Any trace of a burn keeps the fault label."""
+        self._save_profile()
+
+        def verify(**known):
+            st = ui.UIState(cimp_mod, "default", card_label="t1", snap_path=self.snap_copy, start_stage=7)
+            self.assertTrue(st.lock_plan_and_brief(sync_bench=False))
+            st.cold_cycled = True
+            st.cycle_boot_id = "bid-cyc-nb"
+            for k, v in known.items():
+                setattr(st, k, v)
+
+            def _fake_verify(cm, a):
+                with open(SNAP_FIXTURE, "rb") as fh:
+                    cp._write_private_bytes(a.after, fh.read(), mode=0o600)
+                print("PARTIAL: 0 of 15 records are on the card (rows []) and the card reports them consistently.")
+                return vb.RC_PARTIAL
+
+            with mock.patch.object(ui, "read_bench_boot_id", return_value="bid-cyc-nb"), \
+                 mock.patch.object(cb, "cmd_verify", side_effect=_fake_verify):
+                self.assertFalse(st.run_cold_verify_capture())
+            self.assertEqual(st.verify_rc, vb.RC_PARTIAL)
+            scr = _StubScreen(42, 130)
+            ui._draw_stage7(scr, st, self._col(), 3, 38)
+            return " | ".join([st.status_msg, ui._next_step_text(st)[0]] + [t for _, _, t in scr.drawn])
+
+        txt = verify()
+        self.assertIn("NOTHING PROGRAMMED (verified on cold boot)", txt)
+        self.assertNotIn("AFTER FAULT", txt)
+        self.assertNotIn("suspect", txt.lower())
+        for known in (
+            {"last_burn_rc_for_verify": vb.RC_FAULT},
+            {"last_burn_rc_for_verify": 255},
+            {"burn_rc": vb.RC_FAULT},
+            {"last_burn_is_legacy_unknown": True},
+            {"burn_note": "burn interrupted"},
+        ):
+            with self.subTest(known=known):
+                self.assertIn("AFTER FAULT", verify(**known))
 
     def test_stage7_t4_t14_t24_partial_banner_u_reload_refused_rename_and_offwait_floor(self):
         self._save_profile(offwait=5)
@@ -4807,8 +4982,34 @@ class TestLiveTempAdoptionAndSessionGuards(_EnvIsolatedTestCase):
 
         # Stage 4 NEXT guidance shows earlier-session guidance, NOT "Non-Goldilocks"
         nxt_txt, _nxt_col = ui._next_step_text(st)
-        self.assertIn("hold from before this UI session: re-verify ([R]) or DISCARD", nxt_txt)
+        self.assertIn("Hold from earlier: [V], then [R] checks it. Or [G], type DISCARD HOLD.", nxt_txt)
         self.assertNotIn("Non-Goldilocks", nxt_txt)
+
+        # Stage 5: only a card reading may say that the hold is gone, never a link error or a busy lock
+        st.stage = 5
+        with mock.patch.object(st, "preburn_ready_for_stage6", return_value=(False, "x")):
+            st.ctrl_status = {"ok": False, "rc": vb.RC_WINDOW, "window_open": False, "error": "",
+                              "output": "DSOV_STATUS      0x00000001\nwindow: closed: DSOV=0x1 (want 0: inside the window)"}
+            self.assertIn("this hold is gone. Press [7] then [C]", ui._next_step_text(st)[0])
+            st.ctrl_status_t = old_t + 60  # read after the hold
+            self.assertIn("this hold is gone. Press [7] then [C]", ui._next_step_text(st)[0])
+            st.ctrl_status_t = old_t - 60  # a hunt in another window held since this reading
+            self.assertIn("older than the hold on the bench. Press [R]", ui._next_step_text(st)[0])
+            with mock.patch.object(st, "has_active_hold", return_value=False):
+                self.assertIn("this card has no hold. Press [4]", ui._next_step_text(st)[0])
+                st.last_hunt_summary = "rc=3 | " + ui._explain_hunt_exit(3, "connection to the bench was lost (ssh exit 255)")
+                self.assertIn("may still be hunting: press [R] again", ui._next_step_text(st)[0])
+                st.last_hunt_summary = ""
+            # a held card that stops answering (a bumped probe): name the way out, but never from a reading before the hold
+            closed = st.ctrl_status
+            st.ctrl_status = dict(closed, output="STOP: register 0x820000 reads 0xffffffff: controller poisoned or BAR0 dead. Nothing else will be read; cold-boot the card")
+            self.assertIn("older than the hold on the bench. Press [R]", ui._next_step_text(st)[0])
+            st.ctrl_status_t = old_t + 60
+            self.assertIn("any hold is lost. Press [7] then [C]", ui._next_step_text(st)[0])
+            st.ctrl_status = closed
+            for err in ("could not read remote bench_id over SSH (No route to host)", "controller bench lock busy"):
+                st.ctrl_status = {"ok": False, "rc": vb.RC_REFUSED, "window_open": False, "error": err, "output": ""}
+                self.assertNotIn("gone", ui._next_step_text(st)[0])
 
         # Non-HOLD phase with GOLDILOCKS shot must NEVER return GOLDILOCKS HIT
         non_hold_ws = {
@@ -5667,16 +5868,21 @@ class TestVerifyOwedSuspectAndStage7Gates(_EnvIsolatedTestCase):
         self.assertIsNone(st5.last_hunt_rc)
         self.assertEqual(st5.last_hunt_summary, "")
 
-        # 2. Stage 4 [7] jumps to Stage 7 when armed / require_cold_cycle / verify_owed, blocked when clean
-        st6_idle = ui.UIState(cimp_mod, "default", card_label="t1", snap_path=self.snap_copy, start_stage=4)
-        scr6_idle = _ScriptedCursesScreen([ord("7"), ord("q")])
-        with mock.patch.object(ui.curses, "noecho"), \
-             mock.patch.object(ui.curses, "cbreak"), \
-             mock.patch.object(ui.curses, "curs_set"), \
-             mock.patch.object(ui.curses, "has_colors", return_value=False), \
-             mock.patch.object(ui, "_ui_tick"):
-            ui._curses_loop(scr6_idle, st6_idle)
-        self.assertEqual(st6_idle.stage, 4)
+        # 2. Stage 4 [7] jumps to Stage 7, as the hunt hints say; only a running hunt keeps it on the hunt screen
+        for running in (False, True):
+            with self.subTest(stage4_jump7_hunt_running=running):
+                st6_idle = ui.UIState(cimp_mod, "default", card_label="t1", snap_path=self.snap_copy, start_stage=4)
+                st6_idle.hunt_proc = _AliveHuntProc() if running else None
+                scr6_idle = _ScriptedCursesScreen([ord("7"), ord("q")])
+                with mock.patch.object(ui.curses, "noecho"), \
+                     mock.patch.object(ui.curses, "cbreak"), \
+                     mock.patch.object(ui.curses, "curs_set"), \
+                     mock.patch.object(ui.curses, "has_colors", return_value=False), \
+                     mock.patch.object(ui, "_prompt_line", side_effect=["D", "S", "DETACH"]), \
+                     mock.patch.object(ui, "_ui_tick"):
+                    ui._curses_loop(scr6_idle, st6_idle)
+                self.assertEqual(st6_idle.stage, 4 if running else 7)
+                self.assertEqual(any("press [P] to stop it, then [7]" in a for a in st6_idle.activity), running)
 
         for label, prep_fn in (
             ("require_cold_cycle", lambda s: setattr(s, "require_cold_cycle", True)),
@@ -5834,7 +6040,7 @@ class TestVerifyOwedSuspectAndStage7Gates(_EnvIsolatedTestCase):
         self.assertEqual(rc, vb.RC_FAULT)
         self.assertTrue(st.verify_persist_failed)
         out = buf.getvalue()
-        self.assertIn("ERROR: could not persist verify-owed state (disk full); do not continue! Run Stage 7 [C] then [V].", out)
+        self.assertIn("ERROR: could not persist verify-owed state (disk full); do not continue! " + cp.burn_fault_note(rc), out)
         self.assertIn("ERROR: could not persist verify-owed state", st.status_msg)
         self.assertTrue(st._verify_owed())
 
@@ -5934,9 +6140,9 @@ class TestVerifyOwedSuspectAndStage7Gates(_EnvIsolatedTestCase):
             ui._curses_loop(scr_armed, st)
         self.assertEqual(len(refused_modals), 1)
         self.assertIn("REFUSED", refused_modals[0][1])
-        self.assertIn("armed", " ".join(refused_modals[0][2]).lower())
+        self.assertIn("KEEP THE POWER ON", " ".join(refused_modals[0][2]))
         self.assertEqual(st.stage, 7)
-        self.assertIn("armed", st.status_msg.lower())
+        self.assertIn("KEEP THE POWER ON", st.status_msg)
         self.assertTrue(st._verify_owed())
         self.assertFalse(st._is_suspect())
 
@@ -6508,7 +6714,7 @@ class TestVerifyOwedSuspectAndStage7Gates(_EnvIsolatedTestCase):
         st_f.refresh_watch(poll_live=False)
         self.assertFalse(st_f.goldilocks_seen)
         nxt_f, _ = ui._next_step_text(st_f)
-        self.assertIn("HOLD from external CLI/other run (not started by this UI)", nxt_f)
+        self.assertIn("Another run's hold: [V], then [R] checks it. Or [G], type DISCARD HOLD.", nxt_f)
         self.assertNotIn("before this UI session", nxt_f)
         scr_f = _StubScreen(36, 120)
         ui._draw_stage4(scr_f, st_f, self._col(), 3, 32)
@@ -6615,6 +6821,12 @@ class TestVerifyOwedSuspectAndStage7Gates(_EnvIsolatedTestCase):
                 rc_got = ui.run_interactive_burn_screen(st_b, test_row_only=False)
             self.assertEqual(rc_got, test_rc)
             self.assertIn("CONTROLLER MAY STILL BE ARMED; DO NOT TOUCH THE CARD", buf_b.getvalue())
+            # RECOVERY.md: a burn that may have ended inside a row is not cold-cycled by habit
+            self.assertIn(cp.burn_fault_note(test_rc), buf_b.getvalue())
+            self.assertNotIn("Run Stage 7 [C] then [V]", buf_b.getvalue())
+            for stage in (6, 7):
+                st_b.stage = stage
+                self.assertEqual(ui._next_step_text(st_b), (cp.burn_fault_note(test_rc), "red"))
             self.assertGreaterEqual(m_ga.call_count, 1)
             self.assertTrue(any(c.args[2] == saved_tok for c in m_sa.call_args_list))
 
@@ -7735,7 +7947,8 @@ class TestVerifyOwedSuspectAndStage7Gates(_EnvIsolatedTestCase):
         st_id.last_hunt_rc = 5
         st_id.last_hunt_summary = "rc=5 (IDENTITY MISMATCH)"
         nxt_id, _ = ui._next_step_text(st_id)
-        self.assertIn("Stage 1 [R] Re-read cold snapshot", nxt_id)
+        self.assertIn("[Bksp] to Stage 1 [R] Re-read cold snapshot", nxt_id)
+        self.assertLessEqual(len(" NEXT:   " + nxt_id), 78)  # an 80-column screen shows all of it
 
         # 6. Idle Stage 7 shows idle / no cold verify owed (never "Status: pending")
         st_idle = ui.UIState(cimp_mod, "default", card_label="t1", snap_path=self.snap_copy, start_stage=7)
@@ -8922,6 +9135,70 @@ class TestTextLabelsAndNextLines(_EnvIsolatedTestCase):
         self.assertNotIn("fresh hold", txt)
         self.assertEqual(colr, "red")
         self._fits(txt)
+
+    def test_keep_the_power_on_is_only_said_for_a_burn_on_this_boot(self):
+        """An older burn of the same or another card must not turn an arm-check into a burn fault, nor the other way round."""
+        def note(rc, burn_boot="b-now", armed="b-now"):
+            return cp.burn_fault_uncycled(cimp_mod, "default", {
+                "armed_boot_id": armed, "reason": "burn", "suspect": {"card": "t1", "burn_rc": 3, "burn_boot_id": "b-old"},
+                "verify_required": {"card": "t1", "rc": rc, "burn_boot_id": burn_boot},
+            })
+        for rc in (3, 255, 137, -9, "pending"):
+            self.assertTrue(note(rc).startswith("KEEP THE POWER ON: "), rc)
+            self.assertEqual(note(rc, burn_boot=""), note(rc), "an unknown burn boot counts as this one")
+            self.assertEqual(note(rc, burn_boot="b-old"), "")
+            self.assertEqual(note(rc, armed=""), "", "already cold-cycled")
+            self.assertEqual(note(rc, armed="__corrupt__"), "")
+        for rc in (0, 2, 6, 8, None, True):
+            self.assertEqual(note(rc), "", rc)
+
+        st = self._state(stage=7)
+        cb.mark_boot_armed(cimp_mod, "default", "t1", "b-now", "arm-check", cfg=st.eff)
+        st.require_cold_cycle, st.last_burn_rc_for_verify = True, 3  # left over from an earlier burn
+        self.assertIn("Press [C]", ui._next_step_text(st)[0])
+        st.verify_persist_failed = True  # the disk has no record of this burn, the session does
+        self.assertIn("KEEP THE POWER ON", ui._next_step_text(st)[0])
+
+        # the note of an earlier session keeps its advice until the bench was cold-cycled, also with `cimp cycle`
+        for armed in (True, False):
+            if not armed:
+                cb.clear_burnstate(cimp_mod, "default", "t1")
+            st = self._state(stage=1)
+            st.require_cold_cycle, st.persisted_burn_note, st.persisted_burn_card = armed, cp.burn_fault_note(3), "t1"
+            for draw in (ui._draw_stage1, ui._draw_stage6_launcher):
+                scr = _StubScreen(40, 200)
+                draw(scr, st, defaultdict(int), 3, 38)
+                txt = " ".join(t for _, _, t in scr.drawn)
+                self.assertEqual("Earlier session (t1): KEEP THE POWER ON" in txt, armed, draw.__name__)
+                self.assertEqual("Earlier session (t1): BURN FAULT (rc=3); cold-cycled since then." in txt, not armed, draw.__name__)
+
+    def test_plan_mismatch_after_a_hunt_is_not_a_card_mismatch(self):
+        st = self._state(stage=4)
+        st.last_hunt_rc = 3
+        for summary, want in (("PLAN SHA MISMATCH: stop (bootrun exit 4)", "[S]"), ("DIE ID MISMATCH: stop", "IDENTITY MISMATCH")):
+            st.last_hunt_summary = summary
+            self.assertIn(want, ui._next_step_text(st)[0])
+
+    def test_column_writes_count_as_rows_on_the_card(self):
+        for line, want in (
+            ("PARTIAL: 0 of 15 records, 1 of 4 column writes are on the card (rows []) and", (1, 19)),
+            ("PARTIAL: 2 of 15 records, 0 of 4 column writes are on the card (rows [1, 2]) and", (2, 19)),
+            ("PARTIAL: 2 of 15 records are on the card (rows [1, 2]) and", (2, 15)),
+            ("PARTIAL (REGISTERS AT TARGET FOR DONE ROWS; ENGINES NOT VERIFIED): 3 of 15 records on card;", None),
+        ):
+            self.assertEqual(ui._parse_partial_counts([line]), want, line)
+
+    def test_interrupted_verify_does_not_keep_the_last_verdict(self):
+        st = self._state(stage=7)
+        self.assertTrue(st.lock_plan_and_brief(sync_bench=False))
+        st.cold_cycled, st.cycle_boot_id = True, "b-new"
+        st.verify_rc, st.verify_output = 0, ["VERIFIED"]
+        with mock.patch.object(ui, "read_bench_boot_id", return_value="b-new"), \
+             mock.patch.object(cb, "cmd_verify", side_effect=KeyboardInterrupt()) as m_v:
+            with self.assertRaises(KeyboardInterrupt):
+                st.run_cold_verify_capture()
+        self.assertTrue(m_v.called, st.status_msg)
+        self.assertEqual((st.verify_rc, st.verify_output), (None, []))
 
     def test_nothing_owed_after_discard_hold_cycle_does_not_ask_for_verify(self):
         st = self._state()
