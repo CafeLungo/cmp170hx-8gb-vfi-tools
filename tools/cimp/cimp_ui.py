@@ -702,10 +702,12 @@ def _diff_card_identity_safe(card_cfg: dict, info: dict | None, snap_path: str) 
     if not card_cfg or not info:
         return []
     s = info.get("summary") or {}
+    snap_sm_now, snap_sm_ceiling = s.get("snap_sm_now"), s.get("snap_sm_ceiling")
     new_vals = {
         "gpc": str(s.get("gpc_disable") or ""),
-        "smc": "SM now=%d ceiling=%d" % (s.get("snap_sm_now", s.get("sm_now", 0)),
-                                         s.get("snap_sm_ceiling", s.get("sm_ceiling", 0))),
+        # Never propose an smc from the fuse recount: only the printed counts can match the bench gate.
+        "smc": ("SM now=%d ceiling=%d" % (snap_sm_now, snap_sm_ceiling)
+                if isinstance(snap_sm_now, int) and isinstance(snap_sm_ceiling, int) else ""),
         "die_dump": os.path.basename(os.path.abspath(snap_path)) if snap_path else "",
     }
     diffs: list[str] = []
@@ -7503,7 +7505,11 @@ class UIState:
             s = self.info["summary"]
             c.setdefault("tag", "card %s" % self.card_label)
             c["gpc"] = s["gpc_disable"]
-            c["smc"] = "SM now=%d ceiling=%d" % (s["snap_sm_now"], s["snap_sm_ceiling"])
+            snap_sm_now, snap_sm_ceiling = s.get("snap_sm_now"), s.get("snap_sm_ceiling")
+            if isinstance(snap_sm_now, int) and isinstance(snap_sm_ceiling, int):
+                c["smc"] = "SM now=%d ceiling=%d" % (snap_sm_now, snap_sm_ceiling)
+            else:
+                self.log("Snapshot carries no printed SM counts; keeping the existing smc.")
             c["die_dump"] = os.path.basename(os.path.abspath(new_snap))
             c["snapshot_sha256"] = self.info["snap_sha"]
             c["plan_local"] = os.path.dirname(os.path.abspath(new_snap))

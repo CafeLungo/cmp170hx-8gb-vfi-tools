@@ -3902,6 +3902,48 @@ class TestUxHbmAndStageGates(_EnvIsolatedTestCase):
     def _col(self):
         return {k: 0 for k in ("hdr", "bar", "title", "dim", "green", "yellow", "red", "cyan", "magenta", "sel")}
 
+    def test_diff_identity_fallback_never_uses_the_fuse_recount(self):
+        cfg = {"gpc": "0x00000013", "smc": "SM now=70 ceiling=126", "die_dump": "snap-a.json"}
+        recount_only = {"summary": {"gpc_disable": "0x00000013", "sm_now": 74, "sm_ceiling": 128}}
+        printed_same = {"summary": {"gpc_disable": "0x00000013", "snap_sm_now": 70, "snap_sm_ceiling": 126}}
+        printed_diff = {"summary": {"gpc_disable": "0x00000013", "snap_sm_now": 66, "snap_sm_ceiling": 126}}
+        # force the fallback copy: the plan-side diff is unavailable
+        with mock.patch.object(ui.cp, "diff_card_identity", side_effect=RuntimeError("boom")):
+            # a summary without the printed counts must not propose an smc from the recount
+            self.assertEqual(ui._diff_card_identity_safe(cfg, recount_only, "/tmp/x/snap-a.json"), [])
+            self.assertEqual(ui._diff_card_identity_safe(cfg, printed_same, "/tmp/x/snap-a.json"), [])
+            self.assertEqual(
+                ui._diff_card_identity_safe(cfg, printed_diff, "/tmp/x/snap-a.json"),
+                ["smc: SM now=70 ceiling=126 -> SM now=66 ceiling=126"],
+            )
+
+    def test_postburn_identity_recomputes_printed_sm_counts_from_registers(self):
+        self._save_profile()
+        st = ui.UIState(cimp_mod, "default", card_label="t1", snap_path=self.snap_copy, start_stage=7)
+        self.assertTrue(st.lock_plan_and_brief(sync_bench=False))
+        st.cold_cycled = True
+        st.cycle_boot_id = "bid-cyc-smid"
+        st.last_burn_rc_for_verify = vb.RC_ABORTED
+
+        with open(SNAP_FIXTURE) as fh:
+            after_obj = json.load(fh)
+        after_obj.pop("sm_status_now")             # a snapshot from an older vfi_snap.py
+        after_obj.pop("sm_ceiling_nondefective")   # recompute from per_gpc/regs instead
+
+        def _fake_partial_verify(cm, a):
+            cp._write_private_bytes(a.after, json.dumps(after_obj).encode(), mode=0o600)
+            print("PARTIAL: 2 of 15 records are on the card (rows 251..252)")
+            return vb.RC_PARTIAL
+
+        with mock.patch.object(ui, "read_bench_boot_id", return_value="bid-cyc-smid"), \
+             mock.patch.object(cb, "cmd_verify", side_effect=_fake_partial_verify):
+            self.assertFalse(st.run_cold_verify_capture())
+        self.assertEqual(st.verify_rc, vb.RC_PARTIAL)
+
+        self.assertTrue(st.use_verified_postburn_snapshot())
+        _eff2, _src2, cards2 = cimp_mod.resolve("default")
+        self.assertEqual(cards2["t1"]["smc"], "SM now=70 ceiling=126")
+
     def test_ecc_column_decode_is_pure_and_reads_contested_bits(self):
         import copy
         rows = ["0x00000000"] * 512

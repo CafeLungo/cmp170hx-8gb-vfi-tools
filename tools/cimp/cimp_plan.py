@@ -9473,6 +9473,39 @@ echo "CIMP_SNAP_REMOTE=$SAVED"
     return target
 
 
+def _printed_sm_from_regs(values_hex, status_reg_hex):
+    """vfi_snap.py's SM count over the raw snapshot registers (hex strings), same formula as vfi_snap.py."""
+    try:
+        gst = int(status_reg_hex, 16)
+        vals = [int(v, 16) for v in values_hex]
+    except (TypeError, ValueError):
+        return None
+    if len(vals) < fc.TOTAL_GPC:
+        return None
+    return sum(2 * (8 - bin(vals[i] & 0xFF).count("1"))
+               for i in range(fc.TOTAL_GPC) if not (gst >> i) & 1)
+
+
+def printed_sm_fields(snap_obj):
+    """The SM counts vfi_snap.py prints: (sm_status_now, sm_ceiling_nondefective), or (None, None).
+
+    The stored card smc is grepped against the live snapshot line (bootrun.sh), so it must carry the
+    printed counts and never the fuse recount (sm_count): the recount counts aliased-zero SMs back
+    in and is higher on cards with aliases_zero > 0, which fails the bench identity gate and parks
+    the Stage 2 identity dialog. Snapshots that predate the printed keys are recomputed from the
+    raw registers with vfi_snap.py's own formula, so the result is what the tool prints.
+    """
+    def _printed(key, values_key, status_reg_key):
+        v = snap_obj.get(key)
+        if isinstance(v, int) and not isinstance(v, bool):
+            return v
+        return _printed_sm_from_regs((snap_obj.get("per_gpc") or {}).get(values_key),
+                                     (snap_obj.get("regs") or {}).get(status_reg_key))
+
+    return (_printed("sm_status_now", "tpc_status", "GPC_STATUS"),
+            _printed("sm_ceiling_nondefective", "tpc_defective", "GPC_DEFECTIVE"))
+
+
 def inspect_snapshot(snap_path: str) -> dict:
     """Parse and inspect a cold vfi_snap.py --rows snapshot without ever exposing die IDs or raw rows."""
     snap_obj, snap_sha, snap_raw = fc.load_json_sha(snap_path)
@@ -9531,6 +9564,8 @@ def inspect_snapshot(snap_path: str) -> dict:
         if ((snap["regs"][reg] >> bit) & 1) != current[key]:
             replay_mismatches.append("%s live=%d replay=%d" % (fc.BY_KEY[key].name, (snap["regs"][reg] >> bit) & 1, current[key]))
 
+    snap_sm_now, snap_sm_ceiling = printed_sm_fields(snap_obj)
+
     return {
         "snap_obj": snap_obj,
         "snap": snap,
@@ -9550,8 +9585,9 @@ def inspect_snapshot(snap_path: str) -> dict:
             "sm_now": sm_now,
             "sm_ceiling": sm_ceiling,
             "sm_delta": sm_ceiling - sm_now,
-            "snap_sm_now": snap_obj.get("sm_status_now", sm_now),
-            "snap_sm_ceiling": snap_obj.get("sm_ceiling_nondefective", sm_ceiling),
+            "snap_sm_now": snap_sm_now,
+            "snap_sm_ceiling": snap_sm_ceiling,
+            "aliases_zero": snap_obj.get("aliases_zero"),
             "per_gpc": per_gpc,
             "fbp_disable": "%#05x" % fbp_now,
             "fbp_defective": "%#05x" % fbp_def,
@@ -10902,12 +10938,12 @@ def diff_card_identity(card_cfg: dict, info: dict, snap_path: str = "") -> list[
         diffs.append("gpc: %s -> %s" % (old_gpc, new_gpc))
 
     old_smc = (card_cfg.get("smc") or "").strip()
-    if "snap_sm_now" in s and "snap_sm_ceiling" in s:
-        new_smc = "SM now=%d ceiling=%d" % (s["snap_sm_now"], s["snap_sm_ceiling"])
-    elif "sm_now" in s and "sm_ceiling" in s:
-        new_smc = "SM now=%d ceiling=%d" % (s["sm_now"], s["sm_ceiling"])
-    else:
-        new_smc = ""
+    # Only the printed counts can propose an smc: the bench gate greps the live vfi_snap line, and
+    # the fuse recount is a different number on cards with aliased-zero SMs.
+    snap_sm_now, snap_sm_ceiling = s.get("snap_sm_now"), s.get("snap_sm_ceiling")
+    new_smc = ""
+    if isinstance(snap_sm_now, int) and isinstance(snap_sm_ceiling, int):
+        new_smc = "SM now=%d ceiling=%d" % (snap_sm_now, snap_sm_ceiling)
     if old_smc and new_smc and old_smc != new_smc:
         diffs.append("smc: %s -> %s" % (old_smc, new_smc))
 
@@ -10956,7 +10992,15 @@ def register_card_plan(cimp_mod, profile: str, eff: dict, card_label: str, info:
     s = info["summary"]
     c.setdefault("tag", "card %s" % card_label)
     c["gpc"] = s["gpc_disable"]
-    c["smc"] = "SM now=%d ceiling=%d" % (s["snap_sm_now"], s["snap_sm_ceiling"])
+    snap_sm_now, snap_sm_ceiling = s.get("snap_sm_now"), s.get("snap_sm_ceiling")
+    if not isinstance(snap_sm_now, int) or not isinstance(snap_sm_ceiling, int):
+        raise SystemExit(
+            "cimp plan --register: the snapshot carries no printed SM counts (sm_status_now / "
+            "sm_ceiling_nondefective, and no registers to recompute them), so no smc can be stored that "
+            "would match vfi_snap.py output on the bench: re-read the card with the current vfi_snap.py "
+            "(./cimp plan --snap, or Stage 1 [R] in ./cimp start) and register again"
+        )
+    c["smc"] = "SM now=%d ceiling=%d" % (snap_sm_now, snap_sm_ceiling)
     if bdf:
         c["bdf"] = vb.bdf_type(bdf)
     rdir = plan_remote or c.get("plan_remote") or os.path.join(eff["bench_dir"], "plans", card_label)
