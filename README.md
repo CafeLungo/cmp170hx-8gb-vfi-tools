@@ -406,7 +406,7 @@ or the file `vfi_snap.py --rows` writes): then a different card in the slot stop
 ### Controller machine (the PC you run `cimp` on)
 
 The controller needs `bash`, `ssh`, `scp` and `python3` on `PATH`, and nothing else: the plan-file SHA gate
-pulls the bench copies over ssh and hashes both sides with Python's `hashlib`, so no `sha256sum` and no GNU
+pulls the bench copies with scp and hashes both sides with Python's `hashlib`, so no `sha256sum` and no GNU
 coreutils are required (on macOS the Xcode Command Line Tools cover ssh, scp and python3).
 `./cimp config --test` checks all of it. One exception today: the power-cycle probes in
 `tools/runner/bootrun.sh` still shell out to `timeout`, which stock macOS does not ship, so macOS users

@@ -2,12 +2,14 @@
 
 The reviewed plan files and the bench copies must match byte for byte before a
 boot spends a power cycle on a stale plan. Both sides are hashed here with one
-hashlib implementation: the bench copies are pulled over ssh as a single tar
-stream. ssh transport integrity means the bytes hashed are the bytes on the
-bench, which proves the same property as hashing on the bench and comparing,
-while keeping controller tooling out of a security gate: stock macOS has no
-sha256sum, third-party builds vary in output format, and BSD wc left-pads its
-count, which broke the string comparison this gate used to make.
+hashlib implementation; the bench copies are fetched with scp, the OpenSSH file
+transfer bootrun.sh already depends on for runner staging, so the gate adds no
+tool the controller or the bench did not already need. ssh transport integrity
+means the bytes hashed are the bytes on the bench, which proves the same
+property as hashing on the bench and comparing, while keeping controller
+tooling out of a security gate: stock macOS has no sha256sum, third-party
+builds vary in output format, and BSD wc left-pads its count, which broke the
+string comparison this gate used to make.
 
 The bench-side guard at burn exec time (cimp_burn.py, sha256sum -c, exit 73)
 is separate and unchanged.
@@ -17,12 +19,11 @@ The three status strings are part of the documented contract (bootrun.sh exit
 quote them verbatim): keep them byte-identical.
 """
 import hashlib
-import io
 import os
 import shlex
 import subprocess
 import sys
-import tarfile
+import tempfile
 
 STATUS_LOCAL = "PLAN SHA FAILED (local hash): stop"
 STATUS_BENCH = "PLAN SHA FAILED (bench hash): stop"
@@ -42,45 +43,37 @@ def _sha256_file(path):
     return h.hexdigest()
 
 
-def _fetch(ssh_bin, host, plan_remote, names, timeout_s):
-    """One ssh round trip: a tar stream of the bench copies. None when it cannot be fetched."""
-    cmd = "cd %s && tar cf - %s" % (shlex.quote(plan_remote),
-                                    " ".join(shlex.quote(n) for n in names))
-    try:
-        p = subprocess.run([ssh_bin, host, cmd], capture_output=True, timeout=timeout_s)
-    except (subprocess.TimeoutExpired, OSError):
-        return None
-    if p.returncode != 0:
-        return None
-    return p.stdout
+def _fetch(scp_bin, host, plan_remote, names, tmpdir, timeout_s):
+    """scp each bench copy into tmpdir at its mirrored relative name, mode 0600.
 
-
-def _hash_tar(blob, names):
-    """{name: sha256} for the requested members of a tar stream; None when it cannot be read."""
-    try:
-        tf = tarfile.open(fileobj=io.BytesIO(blob), mode="r:")
-    except tarfile.TarError:
-        return None
-    out = {}
-    try:
-        for m in tf.getmembers():
-            if m.isfile() and m.name in names:
-                out[m.name] = hashlib.sha256(tf.extractfile(m).read()).hexdigest()
-    except (OSError, tarfile.TarError, AttributeError):
-        return None
-    finally:
-        tf.close()
-    return out
+    Returns None when every file arrived, otherwise the first name that could
+    not be fetched (missing on the bench, transfer error, or timeout).
+    """
+    for n in names:
+        dst = os.path.join(tmpdir, n)
+        parent = os.path.dirname(dst)
+        if parent and not os.path.isdir(parent):
+            os.makedirs(parent, exist_ok=True)
+        src = "%s:%s" % (host, shlex.quote(os.path.join(plan_remote, n)))
+        try:
+            p = subprocess.run([scp_bin, "-q", src, dst], capture_output=True, timeout=timeout_s)
+        except (subprocess.TimeoutExpired, OSError):
+            return n
+        if p.returncode != 0 or not os.path.isfile(dst):
+            return n
+        os.chmod(dst, 0o600)
+    return None
 
 
 def verify_plan_files(plan_local, plan_files, ssh_host, plan_remote, *,
-                      ssh_bin="ssh", timeout_s=120, card="", fetch=None):
+                      scp_bin="scp", timeout_s=120, card="", fetch=None):
     """True when every plan file exists on both sides and the bytes match.
 
     plan_files is word-split, the semantics the gate's unquoted sha256sum call
-    always had. fetch(ssh_bin, host, plan_remote, names, timeout_s) returns tar
-    bytes or None; injectable for tests. Returns (ok, lines): the caller prints
-    the lines (bootrun.sh tees them into the run log).
+    always had. fetch(scp_bin, host, plan_remote, names, tmpdir, timeout_s)
+    returns None or the first unfetchable name; injectable for tests. Returns
+    (ok, lines): the caller prints the lines (bootrun.sh tees them into the
+    run log).
     """
     fetch = fetch or _fetch
     names = plan_files.split()
@@ -95,31 +88,34 @@ def verify_plan_files(plan_local, plan_files, ssh_host, plan_remote, *,
             local[n] = _sha256_file(os.path.join(plan_local, n))
         except OSError:
             return False, ["plan sha: cannot read %s in %s" % (n, plan_local), STATUS_LOCAL]
-    blob = fetch(ssh_bin, ssh_host, plan_remote, names, timeout_s)
-    if blob is None:
-        return False, [STATUS_BENCH]
-    members = _hash_tar(blob, names)
-    if members is None:
-        return False, ["plan sha: the bench tar stream could not be read", STATUS_BENCH]
+    with tempfile.TemporaryDirectory(prefix="cimp-plansha-") as tmpdir:
+        bad = fetch(scp_bin, ssh_host, plan_remote, names, tmpdir, timeout_s)
+        if bad:
+            return False, ["plan sha: the bench copy of %s is missing or unreadable" % bad,
+                           STATUS_BENCH]
+        remote = {}
+        for n in names:
+            try:
+                remote[n] = _sha256_file(os.path.join(tmpdir, n))
+            except OSError:
+                return False, ["plan sha: the fetched copy of %s is missing or unreadable" % n,
+                               STATUS_BENCH]
     for n in names:
-        if n not in members:
-            return False, ["plan sha: the bench copy of %s is missing" % n, STATUS_BENCH]
-    for n in names:
-        if local[n] != members[n]:
+        if local[n] != remote[n]:
             return False, ["plan sha: %s differs from the reviewed plan" % n, STATUS_MISMATCH]
     return True, ["PLAN SHA MATCH (%s)" % card if card else "PLAN SHA MATCH"]
 
 
 def main(argv):
     if len(argv) < 4:
-        print("usage: cimp_plansha.py PLAN_LOCAL PLAN_FILES SSH_HOST PLAN_REMOTE [CARD [SSH_BIN]]",
+        print("usage: cimp_plansha.py PLAN_LOCAL PLAN_FILES SSH_HOST PLAN_REMOTE [CARD [SCP_BIN]]",
               file=sys.stderr)
         return 1
     plan_local, plan_files, ssh_host, plan_remote = argv[:4]
     card = argv[4] if len(argv) > 4 else ""
-    ssh_bin = argv[5] if len(argv) > 5 else "ssh"
+    scp_bin = argv[5] if len(argv) > 5 else "scp"
     ok, lines = verify_plan_files(plan_local, plan_files, ssh_host, plan_remote,
-                                  ssh_bin=ssh_bin, card=card)
+                                  scp_bin=scp_bin, card=card)
     for ln in lines:
         print(ln)
     return 0 if ok else 1

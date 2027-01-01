@@ -1,6 +1,6 @@
 """Offline tests of tools/cimp/cimp_plansha.py: the controller-side plan SHA gate. Pure stdlib:
-hashlib on the local files, tar streams built in memory for the injected fetch, name validation,
-and the three documented status strings. No ssh, no bench, no network.
+hashlib on the local files, a fake scp binary over a local "bench" tree for the real fetch,
+name validation, and the three documented status strings. No ssh, no bench, no network.
 
 Run:  python3 -I tests/test_cimp_plansha.py"""
 import io
@@ -13,8 +13,8 @@ _HW_GUARD.bootstrap_test_process(__file__)
 import contextlib
 import os
 import shutil
+import stat
 import sys
-import tarfile
 import tempfile
 import unittest
 
@@ -22,109 +22,137 @@ REPO = _os_g.path.dirname(_os_g.path.dirname(_os_g.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(REPO, "tools", "cimp"))
 import cimp_plansha as ps  # noqa: E402
 
+FAKE_SCP = """#!/bin/sh
+# Test double for scp: a download (host:src -> local dst) is a real copy from the
+# local "bench" tree, whose paths are absolute on this machine; anything else succeeds.
+[ "$1" = "-q" ] && shift
+src=$1; dst=$2
+case "$src" in
+  *:*) src=${src#*:}; [ -f "$src" ] || exit 1 ;;
+  *) exit 1 ;;
+esac
+cp "$src" "$dst"
+"""
 
-def _tar_bytes(files):
-    buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w:") as tf:
-        for name in sorted(files):
-            data = files[name]
-            info = tarfile.TarInfo(name)
-            info.size = len(data)
-            tf.addfile(info, io.BytesIO(data))
-    return buf.getvalue()
+
+def _write(path, data):
+    parent = os.path.dirname(path)
+    if parent and not os.path.isdir(parent):
+        os.makedirs(parent)
+    with open(path, "wb") as f:
+        f.write(data)
 
 
 class VerifyPlanFilesTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.tmp)
+        self.local = os.path.join(self.tmp, "plan-local")
+        self.remote = os.path.join(self.tmp, "plan-remote")
+        self.bin = os.path.join(self.tmp, "bin")
+        os.makedirs(self.bin)
         for name, data in (("plan.json", b"plan-bytes"), ("dump.json", b"dump-bytes")):
-            with open(os.path.join(self.tmp, name), "wb") as f:
-                f.write(data)
+            _write(os.path.join(self.local, name), data)
+            _write(os.path.join(self.remote, name), data)
+        self.scp = os.path.join(self.bin, "scp")
+        _write(self.scp, FAKE_SCP.encode())
+        os.chmod(self.scp, 0o755)
 
-    def _ok(self, remote=None, **kw):
-        if remote is None:
-            remote = {"plan.json": b"plan-bytes", "dump.json": b"dump-bytes"}
-        return ps.verify_plan_files(self.tmp, "plan.json dump.json", "h", "/r",
-                                    fetch=lambda *a: _tar_bytes(remote), **kw)
+    def _verify(self, **kw):
+        return ps.verify_plan_files(self.local, "plan.json dump.json", "h", self.remote,
+                                    scp_bin=self.scp, **kw)
 
     def test_match(self):
-        ok, lines = self._ok()
-        self.assertTrue(ok)
+        ok, lines = self._verify()
+        self.assertTrue(ok, lines)
         self.assertEqual(lines, ["PLAN SHA MATCH"])
 
     def test_match_with_card_tag(self):
-        ok, lines = self._ok(card="e")
-        self.assertTrue(ok)
+        ok, lines = self._verify(card="e")
+        self.assertTrue(ok, lines)
         self.assertEqual(lines, ["PLAN SHA MATCH (e)"])
 
     def test_content_mismatch_names_the_file(self):
-        ok, lines = self._ok({"plan.json": b"plan-bytes", "dump.json": b"changed"})
+        _write(os.path.join(self.remote, "dump.json"), b"changed")
+        ok, lines = self._verify()
         self.assertFalse(ok)
         self.assertEqual(lines[-1], ps.STATUS_MISMATCH)
         self.assertIn("dump.json", lines[0])
 
     def test_missing_local_file(self):
-        os.remove(os.path.join(self.tmp, "dump.json"))
-        ok, lines = ps.verify_plan_files(self.tmp, "plan.json dump.json", "h", "/r",
-                                         fetch=lambda *a: _tar_bytes({}))
+        os.remove(os.path.join(self.local, "dump.json"))
+        ok, lines = self._verify()
         self.assertFalse(ok)
         self.assertEqual(lines[-1], ps.STATUS_LOCAL)
         self.assertIn("dump.json", lines[0])
 
-    def test_fetch_failure(self):
-        ok, lines = ps.verify_plan_files(self.tmp, "plan.json", "h", "/r", fetch=lambda *a: None)
-        self.assertFalse(ok)
-        self.assertEqual(lines, [ps.STATUS_BENCH])
-
-    def test_missing_remote_member(self):
-        ok, lines = ps.verify_plan_files(self.tmp, "plan.json", "h", "/r",
-                                         fetch=lambda *a: _tar_bytes({"other.json": b"x"}))
+    def test_missing_remote_file(self):
+        os.remove(os.path.join(self.remote, "dump.json"))
+        ok, lines = self._verify()
         self.assertFalse(ok)
         self.assertEqual(lines[-1], ps.STATUS_BENCH)
-        self.assertIn("missing", lines[0])
+        self.assertIn("dump.json", lines[0])
 
-    def test_unreadable_tar_stream(self):
-        ok, lines = ps.verify_plan_files(self.tmp, "plan.json", "h", "/r", fetch=lambda *a: b"not a tar")
+    def test_scp_binary_missing(self):
+        ok, lines = ps.verify_plan_files(self.local, "plan.json", "h", self.remote,
+                                         scp_bin=os.path.join(self.bin, "no-scp-here"))
         self.assertFalse(ok)
         self.assertEqual(lines[-1], ps.STATUS_BENCH)
-        self.assertIn("could not be read", lines[0])
 
-    def test_subdirectory_name(self):
-        os.makedirs(os.path.join(self.tmp, "sub"))
-        with open(os.path.join(self.tmp, "sub", "plan.json"), "wb") as f:
-            f.write(b"sub-bytes")
-        ok, lines = ps.verify_plan_files(self.tmp, "sub/plan.json", "h", "/r",
-                                         fetch=lambda *a: _tar_bytes({"sub/plan.json": b"sub-bytes"}))
+    def test_subdirectory_name_mirrored(self):
+        _write(os.path.join(self.local, "sub", "plan.json"), b"sub-bytes")
+        _write(os.path.join(self.remote, "sub", "plan.json"), b"sub-bytes")
+        ok, lines = ps.verify_plan_files(self.local, "sub/plan.json", "h", self.remote,
+                                         scp_bin=self.scp)
         self.assertTrue(ok, lines)
 
     def test_unsafe_names_refused(self):
         for bad in ("-x", "/abs/x", "../escape", "a/../../b"):
             with self.subTest(name=bad):
-                ok, lines = ps.verify_plan_files(self.tmp, bad, "h", "/r", fetch=lambda *a: None)
+                ok, lines = ps.verify_plan_files(self.local, bad, "h", self.remote,
+                                                 scp_bin=self.scp)
                 self.assertFalse(ok)
                 self.assertEqual(lines[-1], ps.STATUS_LOCAL)
                 self.assertIn("unsafe", lines[0])
 
     def test_empty_file_list_refused(self):
-        ok, lines = ps.verify_plan_files(self.tmp, "   ", "h", "/r", fetch=lambda *a: None)
+        ok, lines = ps.verify_plan_files(self.local, "   ", "h", self.remote, scp_bin=self.scp)
         self.assertFalse(ok)
         self.assertIn("no plan files", lines[0])
 
-    def test_fetch_binary_missing_returns_none(self):
-        self.assertIsNone(ps._fetch("/nonexistent-ssh-binary-xyz", "h", "/r", ["a"], 5))
+    def test_fetched_copies_are_private(self):
+        # The gate copies plan evidence onto the controller; the copies must not be readable
+        # by other users while they live in the temp dir.
+        modes = []
+
+        def spy(scp_bin, host, plan_remote, names, tmpdir, timeout_s):
+            rc = ps._fetch(scp_bin, host, plan_remote, names, tmpdir, timeout_s)
+            modes.extend(stat.S_IMODE(os.stat(os.path.join(tmpdir, n)).st_mode) for n in names)
+            return rc
+
+        ok, _lines = self._verify(fetch=spy)
+        self.assertTrue(ok)
+        self.assertEqual(modes, [0o600, 0o600])
 
 
 class MainTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.tmp)
-        with open(os.path.join(self.tmp, "plan.json"), "wb") as f:
-            f.write(b"plan-bytes")
+        self.local = os.path.join(self.tmp, "plan-local")
+        _write(os.path.join(self.local, "plan.json"), b"plan-bytes")
 
-    def _run_main(self, argv, remote):
+    def _run_main(self, argv, remote_bytes=None, fetch_rc=None):
         orig = ps._fetch
-        ps._fetch = lambda *a: _tar_bytes(remote)
+
+        def fake(scp_bin, host, plan_remote, names, tmpdir, timeout_s):
+            if fetch_rc is not None:
+                return fetch_rc
+            for n in names:
+                _write(os.path.join(tmpdir, n), remote_bytes)
+            return None
+
+        ps._fetch = fake
         self.addCleanup(setattr, ps, "_fetch", orig)
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
@@ -137,13 +165,18 @@ class MainTest(unittest.TestCase):
             self.assertEqual(ps.main(["only", "two"]), 1)
 
     def test_match_and_mismatch_exit_codes(self):
-        argv = [self.tmp, "plan.json", "h", "/r", "e", "/bin/ssh"]
-        rc, out = self._run_main(argv, {"plan.json": b"plan-bytes"})
+        argv = [self.local, "plan.json", "h", "/r", "e", "/bin/scp"]
+        rc, out = self._run_main(argv, remote_bytes=b"plan-bytes")
         self.assertEqual(rc, 0)
         self.assertEqual(out.strip(), "PLAN SHA MATCH (e)")
-        rc, out = self._run_main(argv, {"plan.json": b"other"})
+        rc, out = self._run_main(argv, remote_bytes=b"other")
         self.assertEqual(rc, 1)
         self.assertIn("PLAN SHA MISMATCH: stop", out)
+
+    def test_fetch_failure_exit_code(self):
+        rc, out = self._run_main([self.local, "plan.json", "h", "/r"], fetch_rc="plan.json")
+        self.assertEqual(rc, 1)
+        self.assertIn("PLAN SHA FAILED (bench hash): stop", out)
 
 
 if __name__ == "__main__":

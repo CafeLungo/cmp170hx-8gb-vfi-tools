@@ -427,10 +427,11 @@ if [ -n "$DIE" ]; then
   case "$VERIFIED_DIE_SHA256" in *[!0-9a-f]*|"") VERIFIED_DIE_SHA256="" ;; esac
 fi
 if [ -n "$PLAN_FILES" ]; then
-  # One hashlib implementation on both sides: the bench copies come over ssh as a tar stream.
-  # This gate must not depend on controller coreutils output (BSD left-pads word counts; a
-  # stock macOS ships no GNU hash tool); the module prints the documented stop strings, exit 4.
-  python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import cimp_plansha as ps; sys.exit(ps.main(sys.argv[2:]))' "$TOOLS/cimp" "$PLAN_LOCAL" "$PLAN_FILES" "$H" "$PLAN_REMOTE" "$CARD" "$(command -v ssh || echo ssh)" || exit 4
+  # One hashlib implementation on both sides; the bench copies come by scp, the transfer this
+  # script already uses for runner staging, so the gate adds no tool anyone needs. It must not
+  # depend on controller coreutils output (BSD left-pads word counts; a stock macOS ships no
+  # GNU hash tool); the module prints the documented stop strings, exit 4.
+  python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import cimp_plansha as ps; sys.exit(ps.main(sys.argv[2:]))' "$TOOLS/cimp" "$PLAN_LOCAL" "$PLAN_FILES" "$H" "$PLAN_REMOTE" "$CARD" "$(command -v scp || echo scp)" || exit 4
 fi
 STAGE_DIR=${BENCH_STAGE_DIR:-}
 if [ -z "$STAGE_DIR" ] && [ -f "$TOOLS/cimp/cimp_burn.py" ]; then
