@@ -212,7 +212,7 @@ case "$cmd" in
                  echo "end temp_raw=380 runner_rc=${FAKE_REMOTE_RC:-0}"; exit "${FAKE_REMOTE_RC:-0}" ;;
   *uptime*) echo "${FAKE_UPTIME:-120}"; exit "${FAKE_UPTIME_RC:-0}" ;;
   *boot_id*) if [ -z "${FAKE_SAME_BOOT:-}" ] && grep -q POWEROFF "$FAKE_DIR/ssh.log"; then echo "fake-boot-id-2"; else echo "fake-boot-id"; fi ;;
-  *sha256sum*) exec bash -c "$cmd" ;;
+  *"tar cf -"*) exec bash -c "$cmd" ;;
   *poweroff*) echo POWEROFF >> "$FAKE_DIR/ssh.log" ;;
 esac
 exit 0''',
@@ -484,6 +484,20 @@ class BootrunTest(unittest.TestCase):
         self.assertEqual(rc, 6, out)
         self.assertIn("NOT A FRESH BOOT: boot_id fake-boot-id after the power cycle, fake-boot-id before", out)
         self.assertNotIn("bash -s --", logs["ssh.log"])                 # no shot, nothing ran on the bench
+
+
+class BootrunControllerDepsTest(unittest.TestCase):
+    """The controller side of bootrun.sh must not invoke tools whose output format varies by
+    platform: BSD wc left-pads its count and stock macOS ships no GNU hash tool, which broke
+    every boot on a macOS controller. The plan SHA gate (tools/cimp/cimp_plansha.py) replaces
+    both with Python hashlib and a tar pull over ssh; this guard keeps them from creeping back."""
+
+    def test_no_wc_or_hash_tool_on_the_controller_side(self):
+        src = open(os.path.join(RUNNER_DIR, "bootrun.sh")).read()
+        controller = src.split("<<'R'", 1)[0]   # everything before the bench-side heredoc
+        self.assertNotRegex(controller, r"\bwc\b")
+        self.assertNotIn("sha256sum", controller)
+        self.assertNotIn("shasum", controller)
 
 
 class HostGuardTest(unittest.TestCase):
