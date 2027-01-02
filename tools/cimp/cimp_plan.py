@@ -10225,8 +10225,19 @@ def print_inspection(info: dict, snap_path: str) -> None:
     print("Cold snapshot: %s (sha256 %s)" % (snap_path, info["snap_sha"][:16] + "..."))
     print("  Chip:     GA100 8 GB (%s, PMC_BOOT_0=%s)  IFF start=row %d  row 487=%s"
           % (s.get("pci_did", "0x20c2"), s["pmc_boot_0"], s["iff_start"], "blank" if s["row_487_blank"] else "NON-BLANK"))
-    print("  Compute:  GPC_DISABLE=%s  GPC_DEFECTIVE=%s  SM now=%d -> ceiling=%d (%+d SMs)"
-          % (s["gpc_disable"], s["gpc_defective"], s["sm_now"], s["sm_ceiling"], s["sm_delta"]))
+    # Two SM counts live side by side and must not be confused: the printed counts are what vfi_snap.py
+    # prints and what the bench identity gate greps for; the fuse recount replays the fuse-disable bits
+    # and counts aliased-zero SMs back in, so it runs higher on those cards. Label each.
+    snap_now, snap_ceil = s.get("snap_sm_now"), s.get("snap_sm_ceiling")
+    snap_az = s.get("aliases_zero")
+    if isinstance(snap_now, int) and isinstance(snap_ceil, int):
+        sm_printed = "identity(printed) now=%d ceiling=%d%s" % (
+            snap_now, snap_ceil,
+            " aliases_zero=%d/17" % snap_az if isinstance(snap_az, int) else "")
+    else:
+        sm_printed = "identity(printed)=unknown (snapshot carries no printed SM counts)"
+    print("  Compute:  GPC_DISABLE=%s  GPC_DEFECTIVE=%s  %s | fuse recount now=%d -> ceiling=%d (%+d SMs)"
+          % (s["gpc_disable"], s["gpc_defective"], sm_printed, s["sm_now"], s["sm_ceiling"], s["sm_delta"]))
     gpc_bits = " ".join("G%d:%d->%d%s" % (g["gpc"], g["sm_now"], g["sm_ceiling"], "(def)" if g["defective"] else "")
                         for g in s["per_gpc"])
     print("  Per-GPC:  %s" % gpc_bits)
@@ -10994,11 +11005,13 @@ def register_card_plan(cimp_mod, profile: str, eff: dict, card_label: str, info:
     c["gpc"] = s["gpc_disable"]
     snap_sm_now, snap_sm_ceiling = s.get("snap_sm_now"), s.get("snap_sm_ceiling")
     if not isinstance(snap_sm_now, int) or not isinstance(snap_sm_ceiling, int):
+        # Lead with the remedy: the TUI logs only the first line, so the action has to be at the front
+        # to survive the width of the Stage 2 log (the CLI prints the whole message either way).
         raise SystemExit(
-            "cimp plan --register: the snapshot carries no printed SM counts (sm_status_now / "
-            "sm_ceiling_nondefective, and no registers to recompute them), so no smc can be stored that "
-            "would match vfi_snap.py output on the bench: re-read the card with the current vfi_snap.py "
-            "(./cimp plan --snap, or Stage 1 [R] in ./cimp start) and register again"
+            "cimp plan --register: re-read the card with the current vfi_snap.py "
+            "(./cimp plan --snap, or Stage 1 [R] in ./cimp start) and register again: the snapshot "
+            "carries no printed SM counts (sm_status_now / sm_ceiling_nondefective, and no registers "
+            "to recompute them), so no smc can be stored that would match vfi_snap.py output on the bench"
         )
     c["smc"] = "SM now=%d ceiling=%d" % (snap_sm_now, snap_sm_ceiling)
     if bdf:

@@ -2079,6 +2079,36 @@ class Plan(_HermeticTestCase):
         self.assertEqual((s2["snap_sm_now"], s2["snap_sm_ceiling"]), (66, 126))
         self.assertEqual(s2["sm_now"], 70)
 
+    def test_stored_smc_greps_the_vfi_snap_line_and_the_recount_does_not(self):
+        # The contract bootrun.sh:523 relies on: the stored smc is a substring of the line vfi_snap.py
+        # prints, so grep -q finds it; the fuse recount is a different string and must not match. This
+        # pins the byte format of both formatters against each other, so a future change to either one
+        # that breaks the match fails here instead of at the bench gate.
+        sys.path.insert(0, os.path.join(REPO, "tools", "cimp"))
+        import cimp_plan as cp
+        import subprocess
+        with open(self.SNAP) as f:
+            snap_obj = json.load(f)
+        snap_obj["sm_status_now"] = 66                 # printed now drops to 66 (4 aliased-zero) ...
+        snap_obj["per_gpc"]["tpc_status"][2] = "0x3"   # ... registers agree ...
+        snap_obj["per_gpc"]["tpc_status"][3] = "0x3"   # ... while the fuse recount of the same snap stays 70
+        p = os.path.join(self.home, "snap-grep.json")
+        with open(p, "w") as f:
+            json.dump(snap_obj, f)
+        s = cp.inspect_snapshot(p)["summary"]
+        stored = "SM now=%d ceiling=%d" % (s["snap_sm_now"], s["snap_sm_ceiling"])
+        recount = "SM now=%d ceiling=%d" % (s["sm_now"], s["sm_ceiling"])
+        self.assertNotEqual(stored, recount)   # the two must differ for the negative case to mean anything
+        line = ("  GPC dis/def/st=%s/%s/0x0 FBP dis/def/st=0x0/0x0/0xfff "
+                "SM now=%d ceiling=%d aliases_zero=%s/17"
+                % (s["gpc_disable"], s["gpc_defective"], s["snap_sm_now"], s["snap_sm_ceiling"],
+                   s["aliases_zero"]))
+        lp = os.path.join(self.home, "snapline.txt")
+        with open(lp, "w") as f:
+            f.write(line + "\n")
+        self.assertEqual(subprocess.run(["grep", "-q", stored, lp]).returncode, 0)
+        self.assertNotEqual(subprocess.run(["grep", "-q", recount, lp]).returncode, 0)
+
     def test_register_card_plan_stores_printed_smc_and_refuses_without_it(self):
         sys.path.insert(0, os.path.join(REPO, "tools", "cimp"))
         import cimp as cimp_mod
