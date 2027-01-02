@@ -1700,7 +1700,13 @@ def check_required(eff, cards, need_card_read=True):
         for k in ("tag",) + (FIRST_READ_KEYS if need_card_read else ()):
             if not c.get(k):
                 probs.append("card %s needs %s" % (label, k))
-        smc = str(c.get("smc") or "").strip()
+        smc_raw = str(c.get("smc") or "")
+        smc = smc_raw.strip()
+        if smc and smc != smc_raw:
+            # The check matches the stripped value but the bench greps the stored string
+            # as-is and the identity diff compares it as-is, so padding can fail the gate.
+            probs.append("card %s smc is stored with surrounding whitespace; it is grep'd at "
+                         "the bench verbatim, so strip it" % label)
         if smc and not R_SMC_LINE.match(smc):
             probs.append("card %s smc %r is not the SM line vfi_snap.py prints (expected "
                          "'SM now=<n> ceiling=<n>', optionally with the ' aliases_zero=<n>/17' "
@@ -1746,9 +1752,9 @@ def run_checks(profile, eff, cards):
         res("config file private (0600)", perms == "0o600", perms)
     res("hunter and runner present", os.path.exists(os.path.join(TOOLS, "hunter", "goldilocks_hunt.py"))
         and os.path.exists(os.path.join(TOOLS, "runner", "bootrun.sh")), TOOLS)
-    missing_tools = [t for t in ("python3", "ssh", "scp") if not shutil.which(t)]
+    missing_tools = [t for t in ("bash", "python3", "ssh", "scp") if not shutil.which(t)]
     res("controller tools on PATH", not missing_tools,
-        "python3, ssh and scp present" if not missing_tools
+        "bash, python3, ssh and scp present" if not missing_tools
         else "missing: %s (bootrun.sh runs on this machine and needs them)" % ", ".join(missing_tools))
     if eff["runner_host"] == "local":
         d = abs_log_dir(eff)

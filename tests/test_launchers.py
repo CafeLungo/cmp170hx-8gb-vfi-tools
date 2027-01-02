@@ -506,7 +506,7 @@ class BootrunControllerDepsTest(unittest.TestCase):
     """The controller side of bootrun.sh must not invoke tools whose output format varies by
     platform: BSD wc left-pads its count and stock macOS ships no GNU hash tool, which broke
     every boot on a macOS controller. The plan SHA gate (tools/cimp/cimp_plansha.py) replaces
-    both with Python hashlib and a tar pull over ssh; this guard keeps them from creeping back."""
+    both with Python hashlib and per-file scp fetches; this guard keeps them from creeping back."""
 
     def test_no_wc_or_hash_tool_on_the_controller_side(self):
         src = open(os.path.join(RUNNER_DIR, "bootrun.sh")).read()

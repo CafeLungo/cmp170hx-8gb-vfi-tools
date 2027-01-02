@@ -98,6 +98,38 @@ class VerifyPlanFilesTest(unittest.TestCase):
                                          scp_bin=os.path.join(self.bin, "no-scp-here"))
         self.assertFalse(ok)
         self.assertEqual(lines[-1], ps.STATUS_BENCH)
+        # The detail names the real cause: the controller cannot run scp at all, so the
+        # bench copy was never fetched. It is not "missing on the bench".
+        self.assertIn("not runnable", lines[0])
+
+    def test_hanging_scp_times_out_and_fails_closed(self):
+        # A hung bench must not hang the boot: subprocess.run kills the scp at the timeout.
+        # One python process, no sh wrapper, so the kill reaps it directly; a wrapper's
+        # orphaned child would keep the capture pipes open and stall the test.
+        slow_scp = os.path.join(self.bin, "slow-scp")
+        _write(slow_scp, ("#!%s\nimport time\ntime.sleep(30)\n" % sys.executable).encode())
+        os.chmod(slow_scp, 0o755)
+        ok, lines = ps.verify_plan_files(self.local, "plan.json", "h", self.remote,
+                                         scp_bin=slow_scp, timeout_s=1)
+        self.assertFalse(ok)
+        self.assertEqual(lines[-1], ps.STATUS_BENCH)
+        self.assertIn("timed out", lines[0])
+
+    def test_metacharacter_name_fails_closed(self):
+        # A hand-crafted plan file name with shell metacharacters passes name validation,
+        # but the fetch cannot address it: SFTP-mode scp (OpenSSH >= 9.0 default, which the
+        # fake double mirrors) looks for a literal file name. Even with identical bytes on
+        # both sides the verdict is fail-closed, never a false MATCH, and the gate runs no
+        # remote shell, so a metacharacter cannot execute anything.
+        name = "plan;rm.json"
+        _write(os.path.join(self.local, name), b"plan-bytes")
+        _write(os.path.join(self.remote, name), b"plan-bytes")
+        ok, lines = ps.verify_plan_files(self.local, name, "h", self.remote, scp_bin=self.scp)
+        self.assertFalse(ok)
+        self.assertEqual(lines[-1], ps.STATUS_BENCH)
+        self.assertIn(name, lines[0])
+        for _root, _dirs, files in os.walk(self.tmp):
+            self.assertNotIn("rm.json", files)
 
     def test_subdirectory_name_mirrored(self):
         _write(os.path.join(self.local, "sub", "plan.json"), b"sub-bytes")
@@ -174,7 +206,8 @@ class MainTest(unittest.TestCase):
         self.assertIn("PLAN SHA MISMATCH: stop", out)
 
     def test_fetch_failure_exit_code(self):
-        rc, out = self._run_main([self.local, "plan.json", "h", "/r"], fetch_rc="plan.json")
+        rc, out = self._run_main([self.local, "plan.json", "h", "/r"],
+                                 fetch_rc=("plan.json", "missing or unreadable"))
         self.assertEqual(rc, 1)
         self.assertIn("PLAN SHA FAILED (bench hash): stop", out)
 

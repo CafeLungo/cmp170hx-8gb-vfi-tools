@@ -232,7 +232,7 @@ with that config. `cimp hunt run` puts the shims first on `PATH` and points `BEN
 
 It first rewrites the profile's generated `ssh_config`, `ssh`/`scp` shims and `bench.conf`; the checks themselves
 are read-only: the settings are complete, the generated files and the config file are private, the hunter and runner
-are present, the controller tools (`python3`, `ssh`, `scp`) are on `PATH` (`bootrun.sh` runs on this machine), the
+are present, the controller tools (`bash`, `python3`, `ssh`, `scp`) are on `PATH` (`bootrun.sh` runs on this machine), the
 log directory is readable (here or on the runner host; a missing local log directory is a SKIP, the
 first run creates it), the bench answers ping (a miss is a SKIP: the bench may be off), ssh to the bench works with
 this profile, and on the bench: the Pico port exists (`test -e`, the port is not
